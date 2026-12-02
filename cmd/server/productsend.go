@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -11,10 +12,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// O card de produto NATIVO (ProductMessage do catálogo) é recurso da API oficial do
-// WhatsApp Business e não pode ser enviado por cliente não-oficial (whatsmeow). O que
-// funciona é mandar o produto como imagem (a foto) + legenda formatada — ou, sem foto,
-// como texto. É o mesmo formato legível que já usamos no inbound (productText).
+// /messages/product manda o produto como imagem (a foto) + legenda formatada — ou, sem
+// foto, como texto —, sem depender de catálogo. É o mesmo formato legível do inbound
+// (productText). Para o card nativo com botão "Ver", use /messages/product-native.
 
 // productSendBody é o corpo do POST /messages/product.
 type productSendBody struct {
@@ -108,12 +108,14 @@ func (s *server) handleSendProduct(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
-// handleSendProductNative envia o CARD DE PRODUTO NATIVO (ProductMessage) referenciando
-// um produto REAL do catálogo da conta. SÓ funciona se a conta conectada for WhatsApp
-// Business E o `productId` existir no catálogo dela — o app do destinatário busca o
-// produto em `businessJid` por esse ID. Com ID inexistente, o card não renderiza.
+// handleSendProductNative envia o CARD DE PRODUTO NATIVO (ProductMessage). O card
+// renderiza com o snapshot enviado (foto, título, preço) mesmo de conta comum —
+// validado em 24/11/2026. A tela de detalhes ("Ver") busca o produto no catálogo de
+// `businessJid` pelo `productId`: sem produto real lá (conta Business), dá
+// "Ocorreu um erro".
 // Corpo: {to, productId, businessJid?, title?, description?, price?, salePrice?,
-//         currency?, retailerId?, url?, image?/imageUrl?}
+//
+//	currency?, retailerId?, url?, image?/imageUrl?}
 func (s *server) handleSendProductNative(w http.ResponseWriter, r *http.Request) {
 	sess := s.pairedSession(w, r.PathValue("sid"))
 	if sess == nil {
@@ -150,6 +152,38 @@ func (s *server) handleSendProductNative(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		bizJid = sess.client.Store.ID.ToNonAD().String()
+	}
+	// Só veio o productId (ou faltou foto/título/preço)? Completa com o produto do
+	// catálogo da própria conta, senão o card chega em branco.
+	ownJid, _ := sess.bizOwnJID()
+	if (strings.TrimSpace(b.BusinessJID) == "" || jidUser(b.BusinessJID) == jidUser(ownJid)) && ownJid != "" &&
+		(b.Title == "" || b.Price.Float() == 0 || (b.Base64 == "" && b.ImageURL == "")) {
+		if raw, err := sess.bizLookupProduct(r.Context(), ownJid, strings.TrimSpace(b.ProductID), false); err == nil && raw != nil {
+			var p bizCatalogProduct
+			if json.Unmarshal(raw, &p) == nil {
+				set := func(dst *string, v *string) {
+					if *dst == "" && v != nil {
+						*dst = *v
+					}
+				}
+				set(&b.Title, p.Name)
+				set(&b.Description, p.Description)
+				set(&b.Currency, p.Currency)
+				set(&b.RetailerID, p.RetailerID)
+				set(&b.URL, p.URL)
+				if b.Price.Float() == 0 && p.Price != nil {
+					b.Price = flexFloat(priceFrom1000(*p.Price))
+				}
+				if b.SalePrice.Float() == 0 && p.SalePrice != nil {
+					b.SalePrice = flexFloat(priceFrom1000(*p.SalePrice))
+				}
+				if b.Base64 == "" && b.ImageURL == "" && len(p.Media.Images) > 0 {
+					b.ImageURL = p.Media.Images[0].Original
+				}
+			}
+		} else if err != nil {
+			log.Printf("product-native: catálogo indisponível p/ completar %s: %v", b.ProductID, err)
+		}
 	}
 	currency := strings.TrimSpace(b.Currency)
 	if currency == "" {
@@ -190,4 +224,13 @@ func (s *server) handleSendProductNative(w http.ResponseWriter, r *http.Request)
 		Product:          snap,
 		BusinessOwnerJID: proto.String(bizJid),
 	}})
+}
+
+// jidUser: parte do usuário de um JID ("5561...@s.whatsapp.net" → "5561...").
+func jidUser(j string) string {
+	j = strings.TrimSpace(j)
+	if i := strings.IndexAny(j, "@:"); i >= 0 {
+		j = j[:i]
+	}
+	return j
 }

@@ -79,6 +79,22 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/silence", s.handleCallSilence)
 	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/transfer", s.handleTransfer)
 	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/pickup", s.handlePickup)
+	// fila ring-next das transferências — transferqueue.go
+	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/transfer/decline", s.handleTransferDecline)
+	mux.HandleFunc("GET /api/sessions/{sid}/calls/queue", s.handleTransferQueue)
+	// transferência com consulta (atendida) — ver consult.go
+	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/consult", s.handleConsultStart)
+	mux.HandleFunc("GET /api/sessions/{sid}/calls/{id}/consult", s.handleConsultGet)
+	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/consult/webrtc", s.handleConsultWebRTC)
+	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/consult/complete", s.handleConsultComplete)
+	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/consult/cancel", s.handleConsultCancel)
+	// roster de atendentes conectados (transferir/consultar um colega) — agents.go
+	mux.HandleFunc("GET /api/sessions/{sid}/calls/agents", s.handleCallAgents)
+	mux.HandleFunc("GET /api/sessions/{sid}/calls/clients", s.handleCallAgents)
+	mux.HandleFunc("POST /api/calls/register", s.handleCallRegister)
+	// música de espera própria da sessão — moh.go
+	mux.HandleFunc("GET /api/sessions/{sid}/moh", s.handleGetMOH)
+	mux.HandleFunc("PUT /api/sessions/{sid}/moh", s.handleSetMOH)
 	mux.HandleFunc("DELETE /api/sessions/{sid}/calls/{id}", s.handleEndCall)
 	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/sign-language", s.handleSignLanguage)
 	mux.HandleFunc("POST /api/calls/{id}/sign-language", s.handleSignLanguageDirect)
@@ -98,6 +114,18 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/interactive", s.handleSendInteractive)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/carousel", s.handleSendCarousel)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/catalog", s.handleSendCatalog)
+	mux.HandleFunc("GET /api/sessions/{sid}/catalog", s.handleGetCatalog)
+	mux.HandleFunc("POST /api/sessions/{sid}/catalog/products", s.handleCreateProduct)
+	mux.HandleFunc("GET /api/sessions/{sid}/catalog/products/{id}", s.handleGetProduct)
+	mux.HandleFunc("PUT /api/sessions/{sid}/catalog/products/{id}", s.handleUpdateProduct)
+	mux.HandleFunc("DELETE /api/sessions/{sid}/catalog/products/{id}", s.handleDeleteProduct)
+	mux.HandleFunc("PUT /api/sessions/{sid}/catalog/products/{id}/visibility", s.handleProductVisibility)
+	mux.HandleFunc("PUT /api/sessions/{sid}/catalog/settings", s.handleCommerceSettings)
+	mux.HandleFunc("GET /api/sessions/{sid}/catalog/collections", s.handleGetCollections)
+	mux.HandleFunc("POST /api/sessions/{sid}/catalog/collections", s.handleCreateCollection)
+	mux.HandleFunc("PUT /api/sessions/{sid}/catalog/collections/{id}", s.handleUpdateCollection)
+	mux.HandleFunc("DELETE /api/sessions/{sid}/catalog/collections/{id}", s.handleDeleteCollection)
+	mux.HandleFunc("POST /api/sessions/{sid}/orders/{orderId}/charge", s.handleOrderCharge)
 	mux.HandleFunc("POST /api/sessions/{sid}/meta-ai", s.handleMetaAI)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/form", s.handleSendForm)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/native-form", s.handleSendNativeForm)
@@ -107,6 +135,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("DELETE /api/sessions/{sid}/schedule/{id}", s.handleCancelScheduled)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/document", s.handleSendDocument)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/sticker", s.handleSendSticker)
+	mux.HandleFunc("POST /api/sessions/{sid}/messages/sound-sticker", s.handleSendSoundSticker)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/location", s.handleSendLocation)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/contact", s.handleSendContact)
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/poll", s.handleSendPoll)
@@ -232,6 +261,9 @@ func (s *server) routes() http.Handler {
 	// Proxy de saída por sessão (http/https/socks5)
 	mux.HandleFunc("GET /api/sessions/{sid}/proxy", s.handleGetProxy)
 	mux.HandleFunc("PUT /api/sessions/{sid}/proxy", s.handleSetProxy)
+	// Opções da conta: ler mensagens automaticamente / sempre online
+	mux.HandleFunc("GET /api/sessions/{sid}/options", s.handleGetOptions)
+	mux.HandleFunc("PUT /api/sessions/{sid}/options", s.handleSetOptions)
 	// Votar numa enquete recebida
 	mux.HandleFunc("POST /api/sessions/{sid}/messages/poll-vote", s.handlePollVote)
 	// Responder (RSVP) um evento recebido
@@ -439,6 +471,8 @@ func widgetAllowed(r *http.Request) bool {
 	p := r.URL.Path
 	switch {
 	case p == "/api/events": // SSE de chamadas
+		return true
+	case r.Method == http.MethodPost && p == "/api/calls/register": // nome do atendente (roster)
 		return true
 	case r.Method == http.MethodGet && p == "/api/chatwoot/resolve": // nome/telefone do contato
 		return true
@@ -780,12 +814,17 @@ func (s *server) handleHold(w http.ResponseWriter, r *http.Request) {
 	}
 	moh := true // por padrão toca música de espera
 	var body struct {
-		MOH *bool `json:"moh"`
+		MOH    *bool  `json:"moh"`
+		MOHURL string `json:"moh_url"`
 	}
 	if json.NewDecoder(r.Body).Decode(&body) == nil && body.MOH != nil {
 		moh = *body.MOH
 	}
-	if err := ac.cm.Hold(moh); err != nil {
+	var loop []float32
+	if moh {
+		loop = sess.mohFor(body.MOHURL)
+	}
+	if err := ac.cm.HoldWith(moh, loop); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
@@ -836,12 +875,25 @@ func (s *server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		To string `json:"to"`
+		To          string `json:"to"`
+		FromLabel   string `json:"fromLabel"`
+		MOHURL      string `json:"moh_url"`
+		Mode        string `json:"mode"`        // "" = fila ring-next; "all" = oferta a todos
+		RingSeconds int    `json:"ringSeconds"` // fila: tempo de toque por atendente
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	to := strings.TrimSpace(body.To)
+	if to != "" && !s.broker.isConnected(sess.id, to) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "atendente de destino não está conectado", "code": "agent_offline"})
+		return
+	}
+	if c := ac.consult.Load(); c != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "há uma consulta em andamento: conclua ou cancele antes"})
+		return
+	}
 
 	// Melhor esforço: coloca em espera com música. Se já estiver em espera, tudo bem.
-	_ = ac.cm.Hold(true)
+	_ = ac.cm.HoldWith(true, sess.mohFor(body.MOHURL))
 
 	from := clientID(r)
 	s.broker.reassignOwner(id, nil) // libera o dono para o alvo poder assumir
@@ -849,8 +901,8 @@ func (s *server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 	if cr, ok := s.broker.getCall(id); ok && cr != nil {
 		peer = cr.Peer
 	}
-	s.broker.emitTransferOffer(sess.id, id, peer, from, strings.TrimSpace(body.To))
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "transferred": true, "to": strings.TrimSpace(body.To)})
+	mode := s.offerTransfer(sess.id, id, peer, from, strings.TrimSpace(body.FromLabel), to, body.Mode, body.RingSeconds)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "transferred": true, "to": to, "mode": mode})
 }
 
 // handlePickup assume uma chamada transferida: fixa o novo dono SEM re-aceitar no
@@ -872,8 +924,7 @@ func (s *server) handlePickup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := clientID(r)
-	if !s.broker.reassignOwner(id, &owner) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such call"})
+	if !s.claimTransfer(w, id, owner) {
 		return
 	}
 	s.broker.emitTransferClaimed(sess.id, id, owner)
@@ -983,12 +1034,15 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		SDPOffer string `json:"sdp_offer"`
+		SDPOffer     string `json:"sdp_offer"`
+		ReloadSafe   *bool  `json:"reloadSafe"`
+		GraceSeconds int    `json:"graceSeconds"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SDPOffer == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sdp_offer required"})
 		return
 	}
+	rs := reloadSafeFrom(body.ReloadSafe, body.GraceSeconds)
 	bridge, answer, err := NewBridge(body.SDPOffer, s.log)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1000,23 +1054,15 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 		s.log.Warn("browser Opus codec unavailable — call audio disabled", "err", ocErr)
 		browserOpus = nil
 	}
-	bridge.OnBrowserRTP = func(payload []byte) {
-		if browserOpus == nil {
-			return
-		}
-		pcm48, err := browserOpus.Decode(payload)
-		if err != nil {
-			return
-		}
-		down := media.Downsample48to16(pcm48)
-		ac.recorder.writeBrowser(down)
-		ac.spies.feed(spySideAgent, down)
-		ac.cm.FeedCapturedPCM(down)
-	}
+	bridge.OnBrowserRTP = agentRTPHandler(ac, browserOpus)
 	bridge.OnBrowserVideo = func(au []byte) {
 		ac.cm.FeedCapturedVideo(au)
 	}
 	bridge.OnTerminalICE = func() {
+		if rs.enabled {
+			go s.orphanCall(sess, ac, callID, func() bool { return ac.bridge == bridge }, rs.grace, "webrtc_failed")
+			return
+		}
 		go sess.terminateCall(callID, core.EndCallReasonUserEnded)
 	}
 	sess.setBridge(callID, bridge, browserOpus)

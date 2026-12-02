@@ -18,27 +18,75 @@ func (s *Session) dispatchWebhook(event string, data any) {
 	if len(hooks) == 0 {
 		return
 	}
-	var body []byte
+	now := time.Now()
+	bodies := map[string][]byte{} // por formato (default / standard-webhooks)
 	for _, h := range hooks {
 		if h.URL == "" || !h.wants(event, data) {
 			continue
 		}
-		if body == nil {
-			b, err := json.Marshal(map[string]any{
-				"session":   s.id,
-				"event":     event,
-				"timestamp": time.Now().UnixMilli(),
-				"data":      data,
-			})
+		body, ok := bodies[h.SignatureFormat]
+		if !ok {
+			b, err := webhookBody(h.SignatureFormat, s.id, event, now, data)
 			if err != nil {
 				return
 			}
-			body = b
+			bodies[h.SignatureFormat], body = b, b
 		}
-		// Entrega confiável (retry/backoff + circuit breaker + DLQ) + assinatura HMAC
-		// opcional (X-Webhook-Signature) quando o webhook tem secret.
-		whDeliver.deliver(whTarget{session: s.id, hook: h.ID, url: h.URL, secret: h.Secret}, event, body)
+		// Entrega confiável (retry/backoff + circuit breaker + DLQ) + assinatura
+		// (X-Webhook-Signature, ou webhook-* no modo standard-webhooks).
+		whDeliver.deliver(whTarget{session: s.id, hook: h.ID, url: h.URL, secret: h.Secret, format: h.SignatureFormat}, event, body)
 	}
+}
+
+// webhookBody monta o corpo da entrega.
+//   - default: {session, event, timestamp (ms), data}
+//   - standard-webhooks: envelope do padrão {type, timestamp (ISO 8601), data},
+//     com a session dentro de data.
+func webhookBody(format, sessionID, event string, at time.Time, data any) ([]byte, error) {
+	if format != webhookFormatStandard {
+		return json.Marshal(map[string]any{
+			"session":   sessionID,
+			"event":     event,
+			"timestamp": at.UnixMilli(),
+			"data":      data,
+		})
+	}
+	d := map[string]any{}
+	switch v := data.(type) {
+	case map[string]any:
+		for k, x := range v {
+			d[k] = x
+		}
+	case nil:
+	default: // struct etc.: vira objeto; se não for objeto, vai em "value"
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		if json.Unmarshal(raw, &d) != nil {
+			d = map[string]any{"value": json.RawMessage(raw)}
+		}
+	}
+	d["session"] = sessionID
+	return json.Marshal(map[string]any{
+		"type":      event,
+		"timestamp": at.UTC().Format(time.RFC3339),
+		"data":      d,
+	})
+}
+
+// isFromMeWebhookEvent diz se o evento é uma mensagem enviada pela própria
+// conta (fromMe), para o filtro ignoreFromMe.
+func isFromMeWebhookEvent(event string, data any) bool {
+	if event != "message" {
+		return false
+	}
+	m, ok := data.(map[string]any)
+	if !ok {
+		return false
+	}
+	me, _ := m["fromMe"].(bool)
+	return me
 }
 
 // isGroupWebhookEvent diz se o evento é de um GRUPO: group_participants sempre;
@@ -101,6 +149,14 @@ func summarizeMessage(evt *events.Message) map[string]any {
 	// foi a primeira resposta a um anúncio do Facebook/Instagram.
 	if ref := messageReferral(evt.Message); ref != nil {
 		out["referral"] = ref
+	}
+	// pedido do catálogo: orderId + token servem no GET /orders/{orderId}?token=
+	if om := evt.Message.GetOrderMessage(); om != nil {
+		out["order"] = orderSummary(om)
+	}
+	// cobrança do vendedor / confirmação de pagamento do cliente / status do pedido
+	if ou := orderUpdateSummary(evt.Message); ou != nil {
+		out["orderUpdate"] = ou
 	}
 	if raw, err := protojson.Marshal(evt.Message); err == nil {
 		out["raw"] = json.RawMessage(raw)

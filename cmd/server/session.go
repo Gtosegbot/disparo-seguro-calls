@@ -58,10 +58,17 @@ type Session struct {
 	webhooks  []WebhookTarget // webhooks da sessão (o "default" é o da rota antiga /webhook)
 	webhookMu sync.Mutex      // serializa alterar+persistir a lista de webhooks
 	avatars   avatarCache     // foto de perfil p/ o Chatwoot (ver avatarcache.go)
-	chatwoot  ChatwootConfig
-	recording bool   // grava as chamadas desta sessão (opt-in)
-	proxy     string // proxy de saída da conexão WhatsApp (http/https/socks5)
-	lastJID   string // último número (JID) que esteve conectado; mantido após desconectar
+	// nome dos grupos p/ os fluxos automáticos (ver cachedGroupName)
+	groupNames avatarCache
+	// última rebusca de grupo após envio recusado (ver allowGroupRefresh)
+	groupRefreshed sync.Map
+	chatwoot       ChatwootConfig
+	recording      bool           // grava as chamadas desta sessão (opt-in)
+	proxy          string         // proxy de saída da conexão WhatsApp (http/https/socks5)
+	options        sessionOptions // ler automático / sempre online (ver sessionoptions.go)
+	// offlineTimer volta a conta para "offline" após o pulso de presença.
+	offlineTimer *time.Timer
+	lastJID      string // último número (JID) que esteve conectado; mantido após desconectar
 
 	// Credenciais SIP desta sessão (modelo Wavoip: o PBX do cliente se registra
 	// no AstraCalls usando estes dados). Definidas na criação da sessão.
@@ -190,9 +197,12 @@ func (s *Session) sendResolvingLID(ctx context.Context, jid types.JID, msg *waE2
 		// o cache de grupo do whatsmeow só é atualizado por notificações; se o
 		// grupo mudou com a sessão offline (deixou de ser só de admins, conta
 		// promovida) ele está velho. Rebusca as informações (atualiza o cache)
-		// e tenta uma vez antes de recusar.
-		if _, gerr := s.client.GetGroupInfo(ctx, jid); gerr == nil {
-			resp, err = s.client.SendMessage(ctx, jid, msg, extra...)
+		// e tenta uma vez antes de recusar (no máximo 1 rebusca por grupo a
+		// cada 5 min).
+		if s.allowGroupRefresh(jid, time.Now()) {
+			if _, gerr := s.client.GetGroupInfo(ctx, jid); gerr == nil {
+				resp, err = s.client.SendMessage(ctx, jid, msg, extra...)
+			}
 		}
 	}
 	if err != nil && isLIDResolveErr(err) && jid.Server == types.DefaultUserServer {
@@ -408,6 +418,11 @@ func (s *Session) keepPresenceActive(ctx context.Context) {
 		return
 	}
 	s.log.Info("keepalive presence enviada", "pushname", s.client.Store.PushName)
+	// Fica online só o suficiente para registrar atividade: com o dispositivo
+	// online o WhatsApp não notifica o celular (ver sessionoptions.go).
+	if !s.alwaysOnlineEnabled() {
+		s.scheduleOffline()
+	}
 }
 
 // presenceFallbackName é o pushname usado apenas quando o aparelho não propaga o
@@ -757,9 +772,10 @@ func (s *Session) rejectOffer(ctx context.Context, node *waBinary.Node, from typ
 }
 
 // maybeMarkRead confirma leitura automática das mensagens recebidas quando
-// read_messages está ligado na config do Chatwoot (paridade com a Evolution).
+// read_messages está ligado nas opções da sessão ou na config do Chatwoot
+// (paridade com a Evolution).
 func (s *Session) maybeMarkRead(ctx context.Context, evt *events.Message) {
-	if !s.getChatwoot().ReadMessages || evt.Info.IsFromMe {
+	if !s.readMessagesEnabled() || evt.Info.IsFromMe {
 		return
 	}
 	// não faz sentido/formato p/ newsletters e status/broadcast
@@ -860,6 +876,9 @@ func (s *Session) handleEvent(rawEvt any) {
 			s.importHistorySync(evt.Data)
 		}()
 	case *events.GroupInfo:
+		if evt.Name != nil {
+			s.updateGroupName(evt.JID, evt.Name.Name)
+		}
 		// entrou/saiu/promoveu no grupo -> webhook + nota no Chatwoot
 		go s.handleGroupSystemEvent(evt)
 	case *events.UndecryptableMessage:
@@ -1126,7 +1145,14 @@ func (s *Session) info() SessionInfo {
 }
 
 func (s *Session) setBridge(callID string, b *Bridge, oc media.Codec) {
-	oldB, oldOC, found := s.reg.setBridge(callID, b, oc)
+	oldB, oldOC, oldWS, found := s.reg.setBridgeExclusive(callID, b, oc)
+	if found {
+		s.reattached(callID)
+	}
+	if oldWS != nil {
+		oldWS.DisableTerminate()
+		oldWS.Close()
+	}
 	if !found {
 		b.Close()
 		if oc != nil {
@@ -1158,6 +1184,9 @@ func (s *Session) removeCall(callID string) {
 		"no_bridge", atomic.LoadUint64(&ac.noBrowserN), "webrtc", ac.bridge != nil, "ws", ac.wsBridge != nil)
 	s.finalizeRecording(ac)
 	ac.spies.closeAll()
+	if c := ac.consult.Swap(nil); c != nil {
+		c.close()
+	}
 	if ac.bridge != nil {
 		ac.bridge.Close()
 	}
@@ -1234,6 +1263,9 @@ func (s *Session) wsCallEvent(callID string, ev map[string]any) {
 // o encerramento da chamada (DisableTerminate).
 func (s *Session) setWSBridge(callID string, b *wsBridge, oc media.Codec) {
 	oldWSB, oldB, oldOC, found := s.reg.setWSBridge(callID, b, oc)
+	if found {
+		s.reattached(callID)
+	}
 	if !found {
 		b.Close()
 		if oc != nil {

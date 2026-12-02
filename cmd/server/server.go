@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 
 	waLog "go.mau.fi/whatsmeow/util/log"
 
@@ -19,6 +20,8 @@ import (
 
 type server struct {
 	broker      *Broker
+	queue       *transferQueue // fila/trava das transferências (transferqueue.go); use transfers()
+	queueOnce   sync.Once
 	sessions    *SessionManager
 	log         *slog.Logger
 	staticDir   string
@@ -52,6 +55,8 @@ func newServer(ctx context.Context, pgURL, pgNamespace, staticDir string, maxCal
 	if log.Enabled(ctx, slog.LevelDebug) {
 		waLogger = waLog.Stdout("WA", "DEBUG", true)
 	}
+	// captura o nonce do catálogo Business (notification que o whatsmeow não trata)
+	waLogger = newNonceTapLogger(waLogger)
 
 	dbProv, err := newDBProvider(ctx, pgURL, pgNamespace, waLogger, log)
 	if err != nil {

@@ -264,3 +264,82 @@ func TestMCPScopedEndpointRejectsBadKey(t *testing.T) {
 		t.Fatalf("chave-mestra em /mcp: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestMCPToolNamesUniqueAndRoutesExist(t *testing.T) {
+	seen := map[string]bool{}
+	for _, tl := range mcpTools {
+		if seen[tl.Name] {
+			t.Fatalf("ferramenta duplicada: %s", tl.Name)
+		}
+		seen[tl.Name] = true
+	}
+	if len(mcpTools) < 150 {
+		t.Fatalf("esperava o catálogo completo, veio %d", len(mcpTools))
+	}
+	tl, _ := mcpFindTool("delete_product")
+	c, err := tl.Build(mcpArgs{"id": "123", "ids": []any{"4", "5"}, "session": "x"})
+	if err != nil || c.Path != "/catalog/products/123" || c.Query.Get("ids") != "4,5" || c.Body != nil {
+		t.Fatalf("delete_product: %+v %v", c, err)
+	}
+	tl, _ = mcpFindTool("create_product")
+	c, err = tl.Build(mcpArgs{"name": "Tenda", "price": 10.5, "session": "x"})
+	b := c.Body.(map[string]any)
+	if err != nil || c.Method != "POST" || b["name"] != "Tenda" || b["price"] != 10.5 || b["session"] != nil {
+		t.Fatalf("create_product: %+v %v", c, err)
+	}
+	tl, _ = mcpFindTool("call_video")
+	if _, err := tl.Build(mcpArgs{"id": "C1"}); err == nil {
+		t.Fatal("call_video sem action deveria falhar")
+	}
+}
+
+func TestMCPToolsets(t *testing.T) {
+	for _, n := range []string{"list_webhooks", "create_webhook", "update_webhook", "delete_webhook", "test_webhook",
+		"get_webhook_status", "list_webhook_dlq", "replay_webhook_dlq", "reenable_webhooks"} {
+		if _, ok := mcpFindTool(n); !ok {
+			t.Fatalf("falta %s", n)
+		}
+	}
+	tl, _ := mcpFindTool("reenable_webhooks")
+	c, _ := tl.Build(mcpArgs{"webhookId": "default"})
+	if c.Method != "POST" || c.Path != "/webhooks/reenable" || c.Query.Get("webhookId") != "default" {
+		t.Fatalf("reenable: %+v", c)
+	}
+	tl, _ = mcpFindTool("update_webhook")
+	c, _ = tl.Build(mcpArgs{"wid": "w1", "url": "https://x", "events": []any{"message"}})
+	if c.Path != "/webhooks/w1" || c.Body.(map[string]any)["url"] != "https://x" || c.Body.(map[string]any)["wid"] != nil {
+		t.Fatalf("update: %+v", c)
+	}
+	if _, err := mcpParseToolsets("loja,xyz"); err == nil {
+		t.Fatal("toolset inválido deveria dar erro")
+	}
+	sets, _ := mcpParseToolsets("mensagens, loja,webhooks")
+	sc := mcpScope{Toolsets: sets}
+	got := map[string]bool{}
+	n := 0
+	for _, tl := range mcpTools {
+		if tl.allowed(sc) {
+			got[tl.Name] = true
+			n++
+		}
+	}
+	for _, must := range []string{"list_sessions", "send_text", "send_list", "list_catalog", "create_product", "list_collections",
+		"charge_order", "send_pix", "create_webhook", "list_chats"} {
+		if !got[must] {
+			t.Fatalf("%s deveria estar em mensagens+loja+webhooks", must)
+		}
+	}
+	for _, not := range []string{"start_call", "create_group", "set_privacy", "api_request", "block_contact"} {
+		if got[not] {
+			t.Fatalf("%s não deveria estar em mensagens+loja+webhooks", not)
+		}
+	}
+	shop, _ := mcpParseToolsets("loja")
+	k := 0
+	for _, tl := range mcpTools {
+		if tl.allowed(mcpScope{Toolsets: shop}) {
+			k++
+		}
+	}
+	t.Logf("mensagens+loja+webhooks=%d loja=%d total=%d", n, k, len(mcpTools))
+}

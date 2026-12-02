@@ -2,6 +2,118 @@
 
 Todas as mudanças relevantes do AstraCalls.
 
+## v1.1.8 — 2026-12-02
+
+Foco em **loja e automação**: cadastro de produtos e coleções no catálogo, pedidos com
+cobrança, card de produto completo só com o ID, **MCP com toda a API** (164 ferramentas,
+grupos por `?toolsets=`, valores em `{amount, currency}`), webhooks no padrão **Standard
+Webhooks**, figurinha com som e, nas ligações, roster de atendentes, transferência
+direcionada, consulta e fila.
+
+### 🛍️ Catálogo e pedidos (conta Business)
+
+- **Cadastrar e listar produtos** pela API, pelo mesmo fluxo do dono no app
+  (`POST/GET /catalog/products`). O produto aparece no app e passa pela análise do WhatsApp;
+  `GET /catalog/products/{id}` mostra a situação (`status_info`: APPROVED, PENDING...).
+- Cria o catálogo da conta quando ainda não existe.
+- **Coleções:** listar, criar, apagar e adicionar produto. **Carrinho** on/off.
+  Ocultar produto e renomear coleção são experimentais.
+- **Editar e apagar produto: experimentais** (o WhatsApp ainda recusa em parte das contas).
+- **Pedidos:** o pedido do cliente chega no webhook (`order`); a loja aceita com
+  `POST /orders/{id}/charge` (cobrança ligada ao pedido) e a confirmação do cliente chega
+  como `orderUpdate`, completada pela cobrança citada quando o WhatsApp não repete os dados.
+  `GET /orders` saiu (o WhatsApp não responde mais).
+- **Card de produto nativo completo só com o `productId`:** foto, nome, descrição e preço
+  vêm do catálogo da conta (antes chegava em branco sem esses campos).
+
+### 🤖 MCP
+
+- **Toda a API no MCP:** 164 ferramentas (catálogo, produtos, coleções, canais, status,
+  comunidades, perfil, privacidade, agendamento, campanhas, controle de chamadas e webhooks).
+- **`?toolsets=`** na URL do MCP expõe só os grupos pedidos: mensagens, extras, status,
+  campanhas, loja, chamadas, grupos, contatos, webhooks, admin
+  (ex.: `/mcp?toolsets=loja,mensagens`).
+- **Dinheiro padronizado:** todo valor vai como `{amount, currency}` (decimal na unidade
+  principal, ISO 4217) em `list_catalog`, `get_product`, `create_product`, `update_product`,
+  `charge_order` e `send_pix`. O valor bruto do WhatsApp fica só em `priceAmount1000`.
+- `send_pix` e `charge_order` (e os endpoints REST de Pix e cobrança) aceitam `currency`
+  (padrão BRL) e recusam outra moeda com erro claro.
+
+### 🔔 Webhooks
+
+- **`signatureFormat: "standard-webhooks"`:** cabeçalhos `webhook-id`, `webhook-timestamp`,
+  `webhook-signature` (v1, segredo `whsec_...`) e corpo `{type, timestamp, data}`. O mesmo
+  `webhook-id` se mantém nas novas tentativas e no reenvio da fila de falhas. O formato
+  padrão não mudou.
+- **`ignoreFromMe`:** não entrega as mensagens enviadas pela própria conta (evita o agente
+  responder a si mesmo).
+- **Testar webhook** devolve o status e o corpo da resposta do receptor.
+
+### 📞 Ligações (atendentes)
+
+- **Roster de atendentes** (`GET /calls/agents`) e **transferência direcionada** com o nome
+  de quem transfere.
+- **Fila FIFO:** transferência sem destino toca um atendente por vez; o atendimento fica
+  travado em quem pegou (sem dois donos).
+- **Consulta** (transferência atendida: fala com o colega antes de passar), **música de
+  espera própria** por conta e **modo reload-safe** (recarregar a página não derruba a
+  ligação). Consulta e fila: experimentais, ainda não validadas em ligação real.
+
+### 💬 Mensagens
+
+- **Figurinha com som** (`POST /messages/sound-sticker`, só conversa individual); imagem
+  estática vira WebP animado de 1 quadro. Experimental.
+
+### 🔧 CI
+
+- Build da imagem (amd64 + arm64) nos runners Ubicloud, sem depender de artefatos do
+  GitHub Actions.
+
+## v1.1.7 — 2026-11-24
+
+Foco em **anti-ban e notificações**: o celular volta a notificar com a API conectada, os
+fluxos automáticos param de consultar o grupo a cada mensagem, e o whatsmeow foi atualizado
+(16/11) com correções de estabilidade.
+
+### ⚙️ Opções da conta (painel)
+
+- Botão **Opções** na conta com dois interruptores: **Ler mensagens automaticamente** e
+  **Sempre online**. API: `GET/PUT /api/sessions/{sid}/options`.
+- **O celular volta a notificar:** com um dispositivo online o WhatsApp não notifica o
+  celular. Agora, com "Sempre online" desligado (padrão), a conta fica online só 1 minuto a
+  cada reforço de presença e volta para offline. Isso basta para evitar o aviso "Será
+  desconectado hoje".
+- Os flags `read_messages`/`always_online` da config do Chatwoot continuam valendo e ficam
+  alinhados com as opções da conta.
+
+### 🛡️ Anti-ban
+
+- **Nome de grupo e de canal em cache** (6 h; erro fica 5 min) nos fluxos automáticos:
+  Chatwoot, enquetes e visualização única. Antes, cada mensagem de grupo consultava o
+  WhatsApp, o que levava à restrição da conta. Quando o grupo é renomeado, o cache é
+  atualizado pelo próprio evento.
+- A nova tentativa de envio em grupo só de admins consulta o grupo no máximo uma vez a cada
+  5 min.
+
+### 💬 Chatwoot
+
+- **Origem do contato (#202):** link `wa.me` e busca do WhatsApp não aparecem mais como
+  "veio de um anúncio". Só vira nota de anúncio quando há `ctwaClid` ou `sourceType: ad`;
+  nos outros casos a nota mostra a origem ("📍 Origem: link do WhatsApp", "busca do
+  WhatsApp"...).
+
+### 👤 Contatos
+
+- `GET /contacts/{jid}` devolve `isBusiness` e `verifiedName` (nome comercial verificado
+  das contas WhatsApp Business).
+
+### 🔧 whatsmeow 16/11
+
+- Sincronização entre aparelhos mais robusta (não descarta atualizações nem sobrescreve
+  chaves), reconexão sem atropelar desconexão, mais formatos de confirmação de leitura,
+  mensagens que falham na descriptografia tratadas antes da confirmação, e cache de grupo
+  corrigido.
+
 ## v1.1.6 — 2026-11-05
 
 Aproveita os recursos novos do whatsmeow de 02/11: o vídeo começa a tocar antes de baixar
