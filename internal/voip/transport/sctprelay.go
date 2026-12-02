@@ -3,6 +3,7 @@ package transport
 import (
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"regexp"
 	"sync"
 	"time"
@@ -15,6 +16,12 @@ import (
 const (
 	relayConnectionTimeout = 20 * time.Second
 	relayKeepaliveInterval = 1100 * time.Millisecond
+	// relayConsentBasePeriod é o período base para renovar o consent freshness
+	// (RFC 7675) no par ativo. O WhatsApp derruba a mídia por volta dos ~20s se não
+	// receber Binding requests periódicos; o WhatsAppPing sozinho (keepalive) não
+	// renova esse consent. A RFC manda: default 5s, cada intervalo randomizado em
+	// 0.8–1.2x (4–6s, nunca < 4s) para evitar sincronização, e expiry de 30s.
+	relayConsentBasePeriod = 5 * time.Second
 
 	// maxDialRelays limita quantos relays são discados por chamada (corta
 	// goroutines/conexões desnecessárias quando o WhatsApp anuncia muitos relays).
@@ -78,6 +85,19 @@ type SctpRelayManager struct {
 	onConnected func(ip string, port int)
 
 	onReceive func(data []byte)
+
+	// groupAllocate, quando setado, substitui o Allocate 1:1 pelo Allocate de GRUPO
+	// (assinaturas de grupo + HBH-FEC). Recebe o endpoint/token/chave do relay e
+	// devolve o pacote STUN pronto. Chamado a cada (re)envio de registro/keepalive.
+	groupAllocate func(ip string, port int, rawToken, key []byte) []byte
+}
+
+// SetGroupAllocate liga o modo de chamada em GRUPO no relay: o Allocate passa a ser
+// montado pela função fornecida (BuildGroupAllocate) em vez do Allocate 1:1.
+func (m *SctpRelayManager) SetGroupAllocate(fn func(ip string, port int, rawToken, key []byte) []byte) {
+	m.mu.Lock()
+	m.groupAllocate = fn
+	m.mu.Unlock()
 }
 
 func NewSctpRelayManager(log *slog.Logger) *SctpRelayManager {
@@ -294,7 +314,7 @@ func (m *SctpRelayManager) sendStunRegistration(conn *relayConnection) {
 	if remoteUfrag == "" {
 		remoteUfrag = info.Token
 	}
-	if remoteUfrag == "" {
+	if remoteUfrag == "" && m.groupAllocate == nil {
 		return
 	}
 	localUfrag := conn.localUfrag
@@ -324,18 +344,25 @@ func (m *SctpRelayManager) sendStunRegistration(conn *relayConnection) {
 		m.sendRaw(conn, BuildBindingRequestWithSubs(nil, nil, subs, false, false))
 
 		if len(info.RawToken) > 0 {
-			var selfSsrcs, peerSsrcs []uint32
-			if len(m.streamSelfSsrcs) > 0 {
-				selfSsrcs = m.streamSelfSsrcs
-				peerSsrcs = m.streamPeerSsrcs
-			} else {
-				selfSsrcs = []uint32{m.audioSsrc}
-				if m.subscriptionSsrc != 0 {
-					peerSsrcs = []uint32{m.subscriptionSsrc}
+			if m.groupAllocate != nil {
+				// Chamada em GRUPO: Allocate com assinaturas de grupo + HBH-FEC.
+				if pkt := m.groupAllocate(info.IP, info.Port, info.RawToken, hmacKey); len(pkt) > 0 {
+					m.sendRaw(conn, pkt)
 				}
+			} else {
+				var selfSsrcs, peerSsrcs []uint32
+				if len(m.streamSelfSsrcs) > 0 {
+					selfSsrcs = m.streamSelfSsrcs
+					peerSsrcs = m.streamPeerSsrcs
+				} else {
+					selfSsrcs = []uint32{m.audioSsrc}
+					if m.subscriptionSsrc != 0 {
+						peerSsrcs = []uint32{m.subscriptionSsrc}
+					}
+				}
+				ssrcList := BuildSSRCSubscriptionList(selfSsrcs, peerSsrcs, 0, 0)
+				m.sendRaw(conn, BuildAllocateForRelay(info.RawToken, ssrcList, hmacKey, info.IP, info.Port))
 			}
-			ssrcList := BuildSSRCSubscriptionList(selfSsrcs, peerSsrcs, 0, 0)
-			m.sendRaw(conn, BuildAllocateForRelay(info.RawToken, ssrcList, hmacKey, info.IP, info.Port))
 		}
 	}
 
@@ -361,7 +388,9 @@ func (m *SctpRelayManager) startKeepalive(conn *relayConnection) {
 	m.sendRaw(conn, BuildWhatsAppPing())
 	ticker := time.NewTicker(relayKeepaliveInterval)
 	conn.keepalive = ticker
+	consent := time.NewTimer(consentInterval())
 	go func() {
+		defer consent.Stop()
 		for {
 			select {
 			case <-ticker.C:
@@ -369,12 +398,60 @@ func (m *SctpRelayManager) startKeepalive(conn *relayConnection) {
 					return
 				}
 				m.sendRaw(conn, BuildWhatsAppPing())
+			case <-consent.C:
+				if conn.state != relayStateOpen || conn.channel == nil {
+					return
+				}
+				m.sendConsentBinding(conn)
+				consent.Reset(consentInterval())
 			case <-conn.stopCh:
 				ticker.Stop()
 				return
 			}
 		}
 	}()
+}
+
+// consentInterval devolve o próximo intervalo entre checks de consent, randomizado
+// em 0.8–1.2x o período base (RFC 7675, seção 5.1). A randomização evita que
+// múltiplas conexões sincronizem os checks; o piso de 4s (0.8*5s) respeita o
+// "MUST NOT set the period between checks to less than 4 seconds".
+func consentInterval() time.Duration {
+	factor := 0.8 + rand.Float64()*0.4 // [0.8, 1.2)
+	return time.Duration(float64(relayConsentBasePeriod) * factor)
+}
+
+// sendConsentBinding reenvia o STUN Binding request autenticado (com as
+// subscriptions) no par ativo, renovando o consent freshness (RFC 7675). Sem
+// esse Binding periódico o WhatsApp expira o consent e encerra a mídia por volta
+// dos ~20s, mesmo com áudio fluindo nos dois sentidos. Reaproveita exatamente os
+// mesmos pacotes que sendStunRegistration já manda no setup.
+func (m *SctpRelayManager) sendConsentBinding(conn *relayConnection) {
+	info := conn.info
+	remoteUfrag := info.AuthToken
+	if remoteUfrag == "" {
+		remoteUfrag = info.Token
+	}
+	localUfrag := conn.localUfrag
+	if remoteUfrag == "" || localUfrag == "" {
+		return
+	}
+	ssrc := m.subscriptionSsrc
+	if ssrc == 0 {
+		ssrc = m.audioSsrc
+	}
+	if ssrc == 0 {
+		return
+	}
+	hmacKey := []byte(info.Key)
+	subs := BuildSenderSubscriptions(ssrc)
+
+	username := []byte(remoteUfrag + ":" + localUfrag)
+	m.sendRaw(conn, BuildBindingRequestWithSubs(username, hmacKey, subs, true, true))
+	if info.Token != "" && info.Token != remoteUfrag {
+		username2 := []byte(info.Token + ":" + localUfrag)
+		m.sendRaw(conn, BuildBindingRequestWithSubs(username2, hmacKey, subs, true, true))
+	}
 }
 
 func (m *SctpRelayManager) sendRaw(conn *relayConnection, data []byte) {

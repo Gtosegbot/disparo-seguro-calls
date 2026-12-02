@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -46,6 +47,11 @@ func (s *server) handleSubscribePresence(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if jid.Server == types.DefaultUserServer {
+		if _, pn, ok := sess.resolveCanonical(r.Context(), jid); ok && pn.User != "" {
+			jid = pn
+		}
+	}
 	if err := sess.client.SubscribePresence(r.Context(), jid); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -86,7 +92,7 @@ func (s *server) handleSetProfileStatus(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status required"})
 		return
 	}
-	if err := sess.client.SetStatusMessage(r.Context(), b.Status); err != nil {
+	if err := sess.client.SetStatusMessage(r.Context(), types.SetStatusInput{Text: &b.Status}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -158,6 +164,8 @@ func (s *server) handleStatusVideo(w http.ResponseWriter, r *http.Request) {
 		Caption: proto.String(b.Caption), Mimetype: proto.String(mime),
 		URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 		FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+		StreamingSidecar:  up.StreamingSidecar,
+		MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
 	}})
 }
 

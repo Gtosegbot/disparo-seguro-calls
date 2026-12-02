@@ -36,7 +36,7 @@ func (s *Session) handleUnavailableViewOnce(evt *events.UndecryptableMessage) {
 		return
 	}
 	notice := prefix + "👁️ _Visualização única_\n_O cliente enviou uma mídia de visualização única. O WhatsApp não libera esse conteúdo para dispositivos conectados (API), então não é possível exibi-la aqui._"
-	if err := cfg.postText(convID, notice, cwIncoming, "", "", 0); err != nil {
+	if err := cfg.postText(convID, notice, cwIncoming, "", "", 0, nil); err != nil {
 		s.log.Error("chatwoot: aviso de view-once falhou", "err", err)
 	}
 }
@@ -62,9 +62,7 @@ func (s *Session) viewOnceConversation(cfg ChatwootConfig, info *types.MessageIn
 		if name == "" {
 			name = phone
 		}
-		if pp, perr := s.client.GetProfilePictureInfo(context.Background(), info.Chat, nil); perr == nil && pp != nil {
-			avatar = pp.URL
-		}
+		avatar = s.cachedAvatar(info.Chat)
 	case types.GroupServer:
 		if !cfg.Groups {
 			return 0, "", false
@@ -74,9 +72,7 @@ func (s *Session) viewOnceConversation(cfg ChatwootConfig, info *types.MessageIn
 		if gi, err := s.client.GetGroupInfo(context.Background(), info.Chat); err == nil && gi.Name != "" {
 			name = gi.Name
 		}
-		if pp, perr := s.client.GetProfilePictureInfo(context.Background(), info.Chat, nil); perr == nil && pp != nil {
-			avatar = pp.URL
-		}
+		avatar = s.cachedAvatar(info.Chat)
 		author := info.PushName
 		if author == "" {
 			author = s.realPhone(info.Sender)

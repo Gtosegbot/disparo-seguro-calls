@@ -19,6 +19,21 @@ var (
 	capabilityPreaccept  = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x07}
 )
 
+// CapabilityOffer expõe a capability de offer (bytes) p/ o pacote call.
+var CapabilityOffer = capabilityOffer
+
+// CapabilityGroupOffer é a capability que o WhatsApp Web envia no offer de GRUPO
+// (capturada de uma chamada de grupo REAL do WhatsApp Web, 2026-10-03). Difere da de
+// 1:1 (f7...13) em 2 bytes (f5...53) — é o bit que diz ao servidor "este cliente faz
+// chamada de grupo". Usar a de 1:1 fazia o servidor recusar o offer de grupo com 427.
+var capabilityGroupOffer = []byte{0x01, 0x05, 0xf5, 0x09, 0xe0, 0xbb, 0x53}
+var CapabilityGroupOffer = capabilityGroupOffer
+
+// CapabilityGroupVideoOffer é a capability de chamada de grupo com VÍDEO (visto nos
+// group_updates reais: 0105f509e0fa53, difere da de áudio só no byte 5: fa vs bb).
+var capabilityGroupVideoOffer = []byte{0x01, 0x05, 0xf5, 0x09, 0xe0, 0xfa, 0x53}
+var CapabilityGroupVideoOffer = capabilityGroupVideoOffer
+
 func BuildOfferStanza(ctx context.Context, sock core.VoipSocket, callID string, callKey []byte, peerJid types.JID, isVideo bool) (waBinary.Node, []types.JID, error) {
 	creator := sock.OwnLID()
 	if creator.IsEmpty() {
@@ -166,11 +181,24 @@ func BuildTerminateElsewhereStanza(peerJid types.JID, callID string, callCreator
 	})
 }
 
-func BuildRejectStanza(peerJid types.JID, callID string, callCreator types.JID) waBinary.Node {
-	return callWrap(peerJid, waBinary.Node{
-		Tag:   "reject",
-		Attrs: waBinary.Attrs{"call-id": callID, "call-creator": callCreator},
-	})
+// BuildRejectStanza monta o <reject> enviado ao chamador quando recusamos uma
+// chamada recebida. Replica EXATAMENTE o RejectCall de referência do whatsmeow:
+// o <call> leva from=ownID e to=callFrom (ambos ToNonAD), e o <reject> leva
+// call-creator=callFrom e count="0". Sem o from e o count o aparelho do chamador
+// não registra a recusa e continua tocando até o timeout.
+func BuildRejectStanza(peerJid types.JID, callID string, callCreator, ownJid types.JID) waBinary.Node {
+	return waBinary.Node{
+		Tag: "call",
+		Attrs: waBinary.Attrs{
+			"id":   GenerateCallStanzaID(),
+			"from": ownJid.ToNonAD(),
+			"to":   peerJid.ToNonAD(),
+		},
+		Content: []waBinary.Node{{
+			Tag:   "reject",
+			Attrs: waBinary.Attrs{"call-id": callID, "call-creator": callCreator.ToNonAD(), "count": "0"},
+		}},
+	}
 }
 
 func BuildPreacceptStanza(peerJid types.JID, callID string, callCreator types.JID) waBinary.Node {

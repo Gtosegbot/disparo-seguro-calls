@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
+
 	callvideo "wacalls/internal/voip/call/video"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/media"
@@ -11,6 +13,7 @@ import (
 	"wacalls/internal/voip/transport"
 	"wacalls/internal/voip/wanode"
 
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -25,6 +28,7 @@ type CallManager struct {
 	srtpSession *media.SrtpSession
 	codec       media.Codec
 	relay       RelayTransport
+	mediaClock  *media.MediaClock // relógio único da call (áudio+vídeo no mesmo eixo)
 
 	selfSsrc      uint32
 	peerSsrcs     []uint32
@@ -53,6 +57,18 @@ type CallManager struct {
 	audioBaseTs        uint32
 	audioPlayedSamples uint64
 
+	recvDiagN     uint64 // diagnóstico: nº de pacotes de áudio do peer recebidos/decodificados do relay
+	rtpRecvN      uint64 // diagnóstico: nº de pacotes RTP crus recebidos do relay (qualquer payload type)
+	unprotectErrN uint64 // diagnóstico: nº de falhas de SRTP unprotect no áudio do peer
+	// peerCallKey: call key que o peer mandou no accept quando difere da nossa; a
+	// chave de RECEPÇÃO é derivada dela (initSrtpKeysLocked não pode voltar à nossa).
+	peerCallKey []byte
+	audioRtpN   uint64 // diagnóstico: nº de pacotes RTP de áudio (PT do WhatsApp) recebidos
+	// energia do áudio decodificado do peer (soma dos quadrados e nº de amostras): média
+	// ~0 com pacotes chegando = chave SRTP errada ou peer mudo (o unprotect não valida a tag).
+	peerEnergySum     float64
+	peerEnergySamples uint64
+
 	OnStateChange func(*CallInfo)
 	OnIncoming    func(*CallInfo)
 	OnEnded       func(*CallInfo)
@@ -61,6 +77,8 @@ type CallManager struct {
 
 	OnVideoUpgradeRequest func(*CallInfo) // o peer pediu um upgrade p/ vídeo
 	OnVideoStateChanged   func(*CallInfo) // qualquer mudança no estado de vídeo
+	OnPeerMute            func(*CallInfo) // o peer mutou/abriu o microfone (<mute_v2>)
+	OnHandRaise           func(*CallInfo) // o peer levantou/baixou a mão (raise_hand)
 }
 
 func NewCallManager(sock core.VoipSocket, log *slog.Logger) *CallManager {
@@ -78,10 +96,12 @@ func NewCallManager(sock core.VoipSocket, log *slog.Logger) *CallManager {
 	m.relay = relay
 	m.video = callvideo.New(log, relay)
 	m.video.OnFrame = func(au []byte) {
+		m.notePeerVideoActive()
 		if m.OnPeerVideo != nil {
 			m.OnPeerVideo(au)
 		}
 	}
+	m.video.OnOrientation = func(o int) { m.notePeerVideoOrientation(o) }
 	return m
 }
 
@@ -159,7 +179,7 @@ func (m *CallManager) StartCall(ctx context.Context, callID string, peerJid type
 
 	selfJid := creator.String()
 	m.selfSsrc = media.GenerateSecureSsrc(callID, selfJid, 0)
-	m.rtpSession = media.NewWhatsAppOpusSession(m.selfSsrc)
+	m.rtpSession = m.newAudioRtpLocked(m.selfSsrc)
 	m.peerSsrcs = []uint32{media.GenerateSecureSsrc(callID, resolved.String(), 0)}
 	m.initCodec()
 	m.mu.Unlock()
@@ -242,11 +262,17 @@ func (m *CallManager) RejectCall(ctx context.Context, callID string, reason core
 		return &CallError{"no call with id " + callID}
 	}
 	_ = call.ApplyTransition(Transition{Type: TransitionLocalRejected, Reason: reason})
-	node := signaling.BuildRejectStanza(wanode.MustJID(call.PeerJid), call.CallID, wanode.MustJID(call.CallCreator))
+	peer := wanode.MustJID(call.PeerJid)
+	// from=ownID no perfil do peer: LID p/ peer @lid, PN p/ peer @s.whatsapp.net.
+	own := m.sock.OwnLID()
+	if peer.Server == types.DefaultUserServer {
+		own = m.sock.OwnPN()
+	}
+	node := signaling.BuildRejectStanza(peer, call.CallID, wanode.MustJID(call.CallCreator), own)
 	m.emitState()
 	m.mu.Unlock()
 
-	go func() { _, _ = m.sock.Query(ctx, node) }()
+	go m.sendEndStanza(ctx, node)
 	m.cleanupMedia()
 	return nil
 }
@@ -264,12 +290,24 @@ func (m *CallManager) EndCall(ctx context.Context, reason core.EndCallReason) er
 	m.emitState()
 	m.mu.Unlock()
 
-	go func() { _, _ = m.sock.Query(ctx, node) }()
+	go m.sendEndStanza(ctx, node)
 	if m.OnEnded != nil {
 		m.OnEnded(ended)
 	}
 	m.cleanupMedia()
 	return nil
+}
+
+// sendEndStanza envia reject/terminate com 1 nova tentativa: socket em
+// reconexão perdia o stanza e o outro lado seguia tocando/em chamada.
+func (m *CallManager) sendEndStanza(ctx context.Context, node waBinary.Node) {
+	if _, err := m.sock.Query(ctx, node); err == nil || ctx.Err() != nil {
+		return
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, err := m.sock.Query(ctx, node); err != nil {
+		m.log.Warn("falha ao enviar fim de chamada (2 tentativas)", "tag", node.Tag, "err", err)
+	}
 }
 
 func (m *CallManager) ownCredJid() string {

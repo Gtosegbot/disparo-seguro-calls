@@ -2,6 +2,8 @@ package main
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"wacalls/internal/voip/call"
 	"wacalls/internal/voip/media"
@@ -14,6 +16,15 @@ type activeCall struct {
 	browserOpus media.Codec
 	recorder    *callRecorder // nil quando a gravação está desligada na sessão
 	aiSessionID string        // ID da AISession associada, se houver IA ativa nesta chamada
+	rtpBridge   *SIPRTPBridge // ponte RTP p/ SIP; nil quando a chamada não é SIP
+	peerAudioN  uint64        // diagnóstico: nº de frames de áudio do peer (WhatsApp) recebidos
+	toBrowserN  uint64        // diagnóstico: frames do peer entregues ao navegador (WebRTC ou WS)
+	noBrowserN  uint64        // diagnóstico: frames do peer descartados sem ponte com o navegador
+	ringTimer   *time.Timer   // timeout de toque: expira a chamada que nunca recebe encerramento
+	answered    atomic.Bool   // marca que a chamada ficou ativa (atendida) — não expirar
+	spies       *spyHub       // espiões (escuta em tempo real do mix dos dois lados); ver spy.go
+	volumeMilli atomic.Int32  // ganho do áudio interlocutor→atendente, em milésimos +1 (0 = não ajustado = 1.0)
+	silenced    atomic.Bool   // toque silenciado na tela (o celular continua tocando)
 }
 
 type callRegistry struct {
@@ -45,8 +56,33 @@ func (r *callRegistry) remove(callID string) (*activeCall, bool) {
 	if !ok {
 		return nil, false
 	}
+	if ac.ringTimer != nil {
+		ac.ringTimer.Stop()
+	}
 	delete(r.calls, callID)
 	return ac, true
+}
+
+// setRingTimer guarda o timer de timeout de toque na chamada. Se a chamada já
+// saiu do registro (encerrou antes de armar), para o timer na hora.
+func (r *callRegistry) setRingTimer(callID string, t *time.Timer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ac, ok := r.calls[callID]; ok {
+		ac.ringTimer = t
+		return
+	}
+	t.Stop()
+}
+
+// stopRingTimer cancela o timer de toque (chamada atendida) sob o lock.
+func (r *callRegistry) stopRingTimer(callID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ac, ok := r.calls[callID]; ok && ac.ringTimer != nil {
+		ac.ringTimer.Stop()
+		ac.ringTimer = nil
+	}
 }
 
 func (r *callRegistry) count() int {
@@ -84,8 +120,23 @@ func (r *callRegistry) drain() []*activeCall {
 	defer r.mu.Unlock()
 	out := make([]*activeCall, 0, len(r.calls))
 	for _, ac := range r.calls {
+		if ac.ringTimer != nil {
+			ac.ringTimer.Stop()
+		}
 		out = append(out, ac)
 	}
 	r.calls = map[string]*activeCall{}
 	return out
+}
+
+func (r *callRegistry) setRTPBridge(callID string, b *SIPRTPBridge) (*SIPRTPBridge, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ac, ok := r.calls[callID]
+	if !ok {
+		return nil, false
+	}
+	oldB := ac.rtpBridge
+	ac.rtpBridge = b
+	return oldB, true
 }

@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
+	"runtime/debug"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wacalls/internal/voip/call"
@@ -22,6 +26,7 @@ import (
 
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -38,20 +43,65 @@ type Session struct {
 	client *whatsmeow.Client
 	reg    *callRegistry
 
+	// cache número(PN)->JID canônico do WhatsApp (via IsOnWhatsApp). Corrige o 9º
+	// dígito brasileiro: o WhatsApp registra o número numa forma canônica (às vezes
+	// sem o 9) e o whatsmeow novo recusa enviar a um PN cujo LID não resolve
+	// ("no LID found"). thread-safe (sync.Map), sem init.
+	canonCache sync.Map
+
 	// store próprio desta sessão (1 banco por sessão)
 	waContainer *sqlstore.Container
 	waDB        *sql.DB
 
 	mu        sync.Mutex
 	auth      AuthSnapshot
-	webhook   string
+	webhooks  []WebhookTarget // webhooks da sessão (o "default" é o da rota antiga /webhook)
+	webhookMu sync.Mutex      // serializa alterar+persistir a lista de webhooks
+	avatars   avatarCache     // foto de perfil p/ o Chatwoot (ver avatarcache.go)
 	chatwoot  ChatwootConfig
 	recording bool   // grava as chamadas desta sessão (opt-in)
 	proxy     string // proxy de saída da conexão WhatsApp (http/https/socks5)
+	lastJID   string // último número (JID) que esteve conectado; mantido após desconectar
+
+	// Credenciais SIP desta sessão (modelo Wavoip: o PBX do cliente se registra
+	// no AstraCalls usando estes dados). Definidas na criação da sessão.
+	SIPUser string
+	SIPPass string
+	SIPURL  string
+
+	// Modelo 2 (UAC): esta sessão se REGISTRA num PBX externo. Protegido por s.mu.
+	SIPExtEnabled bool
+	SIPExtHost    string
+	SIPExtPort    int
+	SIPExtUser    string
+	SIPExtPass    string
+	SIPExtDest    string
+	SIPExtProxy   string // outbound proxy (host[:porta]) — p/ onde mandar REGISTER/INVITE; vazio = usa Host
+	// SIPAgent: o que fazer com INVITE entrante (originar WhatsApp ou atender p/ o agente).
+	SIPAgent sipAgentOpts
+	// estado do registro no PBX externo (registering/registered/failed), atualizado
+	// pelo registrador UAC; exibido no painel. Protegido por s.mu.
+	sipExtStatus string
+	sipExtError  string
 
 	// downAlerted evita repetir o aviso de "sessão desconectada" no Chatwoot
 	// enquanto ela segue caída; volta a false ao reconectar (events.Connected).
 	downAlerted bool
+
+	// Estado da última restrição/time-lock (shadow-ban 463) que o WhatsApp empurra
+	// via NotifyAccountReachoutTimelock. O protocolo não tem consulta — só push —,
+	// então guardamos o último estado em cache. Protegido por s.mu.
+	restrictionActive    bool
+	restrictionType      string
+	restrictionEndsAt    time.Time
+	restrictionUpdatedAt time.Time
+	restrictionAlerted   bool // evita repetir o alerta no Chatwoot enquanto ativa
+
+	// Limite de conversas novas (message capping, ver capping.go). Protegido por s.mu.
+	capping        *messageCapping
+	cappingAt      time.Time
+	cappingErr     string
+	cappingAlerted string // último status alertado no Chatwoot ("" = nenhum)
 
 	// sentIDs guarda os IDs de mensagens que ESTE cliente enviou, com a origem
 	// (API ou agente do Chatwoot), para decidir o que fazer quando voltarem como
@@ -65,6 +115,13 @@ type Session struct {
 	// chegam em goroutines separadas e criariam contatos/conversas duplicados no
 	// Chatwoot se rodassem ensureContact/ensureConversation concorrentemente.
 	importMu sync.Mutex
+
+	// Chamada em GRUPO (experimental, atrás da flag WACALLS_GROUP_CALLS). Criado sob
+	// demanda. Protegido por s.mu.
+	groupCall *call.GroupCallManager
+	// Roster da chamada de grupo ativa: número do LID (parte antes do ':') -> telefone
+	// e nome, p/ o painel rotular os vídeos com número+nome em vez do @lid.
+	groupRoster map[string]groupRosterEntry
 }
 
 // Origem de uma mensagem enviada por nós. O agente do Chatwoot nunca é espelhado
@@ -111,8 +168,49 @@ func (s *Session) selfSentOrigin(id string) (origin string, ok bool) {
 
 // sendAndMark envia uma mensagem, a registra como "enviada por nós" e devolve o
 // ID da mensagem do WhatsApp (usado p/ gravar o source_id no Chatwoot).
+// sendResolvingLID envia a mensagem e, no ErrRecipientNotOnWhatsApp (número sem
+// mapeamento PN↔LID no store — ex.: 9º dígito BR), resolve o LID+PN canônicos via
+// IsOnWhatsApp, GRAVA o mapeamento e reenvia PELO PN (e por fim pelo @lid cru).
+// Usado por TODOS os envios (sendTo/API e sendAndMark/Chatwoot) para que o 9º
+// dígito não quebre nenhum caminho de envio.
+//
+// Em grupo, liga CheckPermissions: se o grupo só aceita mensagens de admins e a
+// conta não é admin, o whatsmeow recusa na hora (ErrNoPermissionInGroup) em vez
+// de mandar uma mensagem que o WhatsApp descarta.
+func (s *Session) sendResolvingLID(ctx context.Context, jid types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	if jid.Server == types.GroupServer {
+		if len(extra) == 0 {
+			extra = []whatsmeow.SendRequestExtra{{}}
+		}
+		extra[0].CheckPermissions = true
+	}
+	jid = s.canonicalBRTarget(ctx, jid)
+	resp, err := s.client.SendMessage(ctx, jid, msg, extra...)
+	if errors.Is(err, whatsmeow.ErrNoPermissionInGroup) {
+		// o cache de grupo do whatsmeow só é atualizado por notificações; se o
+		// grupo mudou com a sessão offline (deixou de ser só de admins, conta
+		// promovida) ele está velho. Rebusca as informações (atualiza o cache)
+		// e tenta uma vez antes de recusar.
+		if _, gerr := s.client.GetGroupInfo(ctx, jid); gerr == nil {
+			resp, err = s.client.SendMessage(ctx, jid, msg, extra...)
+		}
+	}
+	if err != nil && isLIDResolveErr(err) && jid.Server == types.DefaultUserServer {
+		if lid, pn, ok := s.resolveCanonical(ctx, jid); ok {
+			s.client.StoreLIDPNMapping(ctx, lid, pn)
+			s.log.Info("reenvio após gravar mapeamento LID", "orig", jid.String(), "lid", lid.String(), "pn", pn.String())
+			resp, err = s.client.SendMessage(ctx, pn, msg, extra...)
+			if err != nil {
+				s.log.Warn("envio pelo PN falhou; tentando @lid direto", "err", err, "lid", lid.String())
+				resp, err = s.client.SendMessage(ctx, lid, msg, extra...)
+			}
+		}
+	}
+	return resp, err
+}
+
 func (s *Session) sendAndMark(ctx context.Context, jid types.JID, msg *waE2E.Message) (string, error) {
-	resp, err := s.client.SendMessage(ctx, jid, msg)
+	resp, err := s.sendResolvingLID(ctx, jid, msg)
 	if err != nil {
 		return "", err
 	}
@@ -120,16 +218,88 @@ func (s *Session) sendAndMark(ctx context.Context, jid types.JID, msg *waE2E.Mes
 	return resp.ID, nil
 }
 
-func (s *Session) setWebhook(url string) {
-	s.mu.Lock()
-	s.webhook = url
-	s.mu.Unlock()
+// canonicalBRTarget corrige o destino de número brasileiro antes do envio. O
+// whatsmeow troca o PN pelo LID do banco local SEM consultar o WhatsApp; se esse
+// mapeamento estiver velho (visto em 14/10/2026: 5561996878959 → LID de outra
+// conta), a mensagem sai sem nenhum aparelho do destinatário e a API ainda
+// responde sucesso. Aqui o número é conferido no WhatsApp (IsOnWhatsApp, em cache
+// por sessão): usa a forma canônica do número (9º dígito) e, se o LID local
+// divergir do real, manda direto para o LID real.
+func (s *Session) canonicalBRTarget(ctx context.Context, jid types.JID) types.JID {
+	u := jid.User
+	if jid.Server != types.DefaultUserServer || !strings.HasPrefix(u, "55") || (len(u) != 12 && len(u) != 13) {
+		return jid
+	}
+	lid, pn, ok := s.resolveCanonical(ctx, jid)
+	if !ok {
+		return jid
+	}
+	if stored, err := s.client.Store.LIDs.GetLIDForPN(ctx, jid.ToNonAD()); err == nil && !stored.IsEmpty() && stored.User != lid.User {
+		s.log.Warn("mapeamento LID local divergente do WhatsApp; enviando ao LID real",
+			"pn", jid.String(), "lid_local", stored.String(), "lid_real", lid.String())
+		return lid
+	}
+	if pn.User != "" && pn.User != u {
+		return pn
+	}
+	return jid
 }
 
-func (s *Session) getWebhook() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.webhook
+// isPermanentSendErr indica erro de envio que repetir não resolve: número sem
+// WhatsApp ou grupo em que só administradores podem enviar.
+func isPermanentSendErr(err error) bool {
+	return errors.Is(err, whatsmeow.ErrRecipientNotOnWhatsApp) || errors.Is(err, whatsmeow.ErrNoPermissionInGroup)
+}
+
+// isLIDResolveErr indica que o whatsmeow não conseguiu resolver o LID do
+// destinatário (novo requisito do WhatsApp) — normalmente por o número (PN)
+// estar num formato que o servidor não reconhece. O "sem LID no servidor" vem
+// tipado (ErrRecipientNotOnWhatsApp); a falha de leitura do store local, não.
+func isLIDResolveErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, whatsmeow.ErrRecipientNotOnWhatsApp) || strings.Contains(err.Error(), "get LID for PN")
+}
+
+type canonInfo struct {
+	lid types.JID
+	pn  types.JID
+	ok  bool
+}
+
+// resolveCanonical consulta IsOnWhatsApp e devolve o LID e o PN canônicos do
+// número (corrige o 9º dígito brasileiro — o WhatsApp devolve a forma real
+// registrada + o LID). Cacheia por sessão. ok=false se o número não é registrado
+// ou não tem LID. O pn devolvido é sempre um @s.whatsapp.net (o canônico, ou o
+// original como fallback) para casar com StoreLIDPNMapping/GetLIDForPN.
+func (s *Session) resolveCanonical(ctx context.Context, jid types.JID) (types.JID, types.JID, bool) {
+	if jid.User == "" {
+		return types.JID{}, types.JID{}, false
+	}
+	if v, ok := s.canonCache.Load(jid.User); ok {
+		ci := v.(canonInfo)
+		return ci.lid, ci.pn, ci.ok
+	}
+	resp, err := s.client.IsOnWhatsApp(ctx, []string{"+" + jid.User})
+	if err != nil || len(resp) == 0 || !resp[0].IsIn {
+		s.canonCache.Store(jid.User, canonInfo{ok: false})
+		return types.JID{}, types.JID{}, false
+	}
+	it := resp[0]
+	lid := it.JID.ToNonAD()
+	pn := it.PhoneNumber.ToNonAD()
+	if pn.IsEmpty() || pn.Server != types.DefaultUserServer {
+		pn = jid.ToNonAD() // fallback: PN original
+	}
+	// só é útil quando temos um LID de verdade (@lid) pra gravar/mapear
+	if lid.IsEmpty() || lid.Server != types.HiddenUserServer {
+		s.canonCache.Store(jid.User, canonInfo{ok: false})
+		return types.JID{}, types.JID{}, false
+	}
+	ci := canonInfo{lid: lid, pn: pn, ok: true}
+	s.canonCache.Store(jid.User, ci)
+	return lid, pn, true
 }
 
 func (s *Session) setChatwoot(c ChatwootConfig) {
@@ -199,8 +369,73 @@ func newSession(mgr *SessionManager, id, name string, client *whatsmeow.Client) 
 		auth:   AuthSnapshot{State: "connecting"},
 		reg:    newCallRegistry(),
 	}
+	configureClient(client)
 	client.AddEventHandler(s.handleEvent)
+	go s.runPresenceKeepalive()
+	go s.runCappingRefresh()
 	return s
+}
+
+// keepPresenceActive marca a conta como disponível para o WhatsApp registrar
+// atividade do dispositivo vinculado e não removê-lo por inatividade. Ignora
+// silenciosamente ErrNoPushName (o pushname ainda não chegou; reenviamos no
+// evento PushNameSetting) e só loga outras falhas em debug.
+func (s *Session) keepPresenceActive(ctx context.Context) {
+	// Sem pushname o WhatsApp recusa a presença (ErrNoPushName) e o dispositivo
+	// nunca é marcado como ativo. No Connected há uma corrida: o pushname pode
+	// ainda não ter sido carregado do store/app-state. Esperamos alguns segundos
+	// pelo nome real antes de recorrer a um fallback (evita broadcastar o nome
+	// genérico quando o real está a caminho). Se mesmo assim não vier, usamos o
+	// fallback só para habilitar a presença — o nome real é reenviado no próximo
+	// ciclo (PushNameSetting ou keepalive).
+	for i := 0; i < 5 && len(s.client.Store.PushName) == 0; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if len(s.client.Store.PushName) == 0 {
+		s.client.Store.PushName = presenceFallbackName
+	}
+	err := s.client.SendPresence(ctx, types.PresenceAvailable)
+	if err != nil {
+		if errors.Is(err, whatsmeow.ErrNoPushName) {
+			s.log.Warn("keepalive presence: sem pushname, presença não enviada")
+		} else {
+			s.log.Warn("keepalive presence falhou", "err", err)
+		}
+		return
+	}
+	s.log.Info("keepalive presence enviada", "pushname", s.client.Store.PushName)
+}
+
+// presenceFallbackName é o pushname usado apenas quando o aparelho não propaga o
+// nome real para este dispositivo — necessário para o WhatsApp aceitar a presença
+// e manter o companion ativo. É sobrescrito pelo nome real no PushNameSetting.
+const presenceFallbackName = "WhatsApp"
+
+// presenceKeepaliveInterval reforça a presença periodicamente: uma conexão
+// estável pode ficar dias no ar sem reconectar, e a "última sessão ativa" só é
+// atualizada quando enviamos presença — sem esse reforço a data envelhece e o
+// WhatsApp acaba agendando a remoção do dispositivo por inatividade.
+const presenceKeepaliveInterval = 6 * time.Hour
+
+// runPresenceKeepalive vive junto com a sessão (encerra no shutdown do app) e
+// reenvia a presença available enquanto a conta estiver conectada e pareada.
+func (s *Session) runPresenceKeepalive() {
+	ticker := time.NewTicker(presenceKeepaliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.mgr.appCtx.Done():
+			return
+		case <-ticker.C:
+			if s.client.IsConnected() && s.client.IsLoggedIn() {
+				s.keepPresenceActive(s.mgr.appCtx)
+			}
+		}
+	}
 }
 
 // createCall monta a chamada. record liga a gravação nesta chamada específica —
@@ -208,7 +443,8 @@ func newSession(mgr *SessionManager, id, name string, client *whatsmeow.Client) 
 func (s *Session) createCall(callID string, record bool) *call.CallManager {
 	cm := call.NewCallManager(wa.NewSocket(s.client), s.log)
 	s.wireCall(cm, callID)
-	ac := &activeCall{cm: cm}
+	ac := &activeCall{cm: cm, spies: newSpyHub()}
+	ac.spies.OnChange = func(n int) { s.mgr.broker.emitCallSpy(s.id, callID, n) }
 	if record {
 		ac.recorder = newCallRecorder(callID, s.log, time.Now())
 	}
@@ -222,26 +458,72 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 		// telefone real (PN) e, se der, pro nome do contato — senão a UI/widget
 		// mostra o LID cru (issue #9).
 		phone, name := s.resolvePeer(c.PeerJid)
+		// se o LID não resolveu pelo mapa local, usa o caller_pn que o offer trouxe.
+		if phone == "" && c.CallerPn != "" {
+			phone = digitsOnly(c.CallerPn)
+		}
+		// peer EXPOSTO = PN (resolvido ou do offer) ou vazio, NUNCA o LID cru (senão o
+		// widget/integração faz `phone || peer` e cria contato lixo — bug 01/10).
+		peerOut := phone
 		s.mgr.broker.upsertCall(CallRecord{
-			SessionID: s.id, CallID: c.CallID, Direction: "inbound", Peer: c.PeerJid,
+			SessionID: s.id, CallID: c.CallID, Direction: "inbound", Peer: peerOut,
 			StartedAt: time.Now().UnixMilli(), Status: StatusRinging,
 		})
-		s.mgr.broker.emitIncoming(s.id, c.CallID, c.PeerJid, phone, name, c.MediaType == core.CallMediaTypeVideo)
+		// diagnóstico: mostra o account_id da sessão e quantos assinantes vão
+		// receber. subs_matched inclui o painel (accountID 0); se um widget está
+		// aberto na conta certa, ele entra no matched — senão cai em
+		// subs_widget_other_acct (conta divergente) ou nem aparece (não conectou).
+		acct, total, matched, otherAcct := s.mgr.broker.subscriberScope(s.id)
+		s.log.Info("incoming call: broadcasting", "callID", c.CallID, "peer", c.PeerJid,
+			"acct", acct, "subs_total", total, "subs_matched", matched, "subs_widget_other_acct", otherAcct)
+		s.mgr.broker.emitIncoming(s.id, c.CallID, peerOut, phone, name, c.MediaType == core.CallMediaTypeVideo)
+		// se um tronco SIP está registrado, toca essa chamada no ramal também. O
+		// caller ID do SIP é o telefone resolvido; o LID cru só como último recurso
+		// (o PBX mostraria um "número" que não dá para retornar).
+		if s.mgr.sipInbound != nil {
+			callerID := phone
+			if callerID == "" {
+				callerID = sipUserPart(c.PeerJid)
+			}
+			s.mgr.sipInbound(s, c.CallID, callerID)
+		}
 	}
 	cm.OnStateChange = func(c *call.CallInfo) {
 		if c.IsEnded() {
 			livekitbridge.Default().DetachCall(c.CallID)
+			// avisa o consumidor do WS (se abriu com ?events=1) antes de fechar.
+			s.wsCallEvent(c.CallID, map[string]any{"type": "call-ended", "reason": string(c.StateData.EndReason)})
+			if ac, ok := s.reg.get(c.CallID); ok && ac.rtpBridge != nil {
+				ac.rtpBridge.NotifyEnded(string(c.StateData.EndReason))
+			}
 			s.removeCall(c.CallID)
 			s.mgr.broker.endCall(c.CallID, string(c.StateData.EndReason))
 			return
+		}
+		// espelha a mudança de estado no WS (connected/hold/etc.) para o consumidor.
+		s.wsCallEvent(c.CallID, map[string]any{"type": "call-status", "status": mapStatus(c.StateData.State)})
+		// SIP: quando a chamada WhatsApp fica ativa, libera o 200 OK do lado SIP.
+		if c.IsActive() {
+			if ac, ok := s.reg.get(c.CallID); ok {
+				// atendida: marca e cancela o timeout de toque (não expirar).
+				ac.answered.Store(true)
+				s.reg.stopRingTimer(c.CallID)
+				if ac.rtpBridge != nil {
+					ac.rtpBridge.NotifyActive()
+				}
+			}
 		}
 		dir := "outbound"
 		if c.Direction == core.CallDirectionIncoming {
 			dir = "inbound"
 		}
 		existing, _ := s.mgr.broker.getCall(c.CallID)
+		peerOut := s.callPeerOut(c.PeerJid)
+		if peerOut == "" && c.CallerPn != "" {
+			peerOut = digitsOnly(c.CallerPn)
+		}
 		rec := CallRecord{
-			SessionID: s.id, CallID: c.CallID, Direction: dir, Peer: c.PeerJid,
+			SessionID: s.id, CallID: c.CallID, Direction: dir, Peer: peerOut,
 			StartedAt: time.Now().UnixMilli(), Status: mapStatus(c.StateData.State),
 			Held: c.StateData.State == core.CallStateOnHold,
 		}
@@ -260,7 +542,11 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 		}
 	}
 	cm.OnEnded = func(c *call.CallInfo) {
-		livekitbridge.Default().DetachCall(c.CallID)
+			livekitbridge.Default().DetachCall(c.CallID)
+			s.wsCallEvent(c.CallID, map[string]any{"type": "call-ended", "reason": string(c.StateData.EndReason)})
+		if ac, ok := s.reg.get(c.CallID); ok && ac.rtpBridge != nil {
+			ac.rtpBridge.NotifyEnded(string(c.StateData.EndReason))
+		}
 		s.removeCall(c.CallID)
 		s.mgr.broker.endCall(c.CallID, string(c.StateData.EndReason))
 	}
@@ -268,10 +554,6 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 		ac, ok := s.reg.get(callID)
 		if !ok {
 			return
-		}
-		// grava o lado do peer (WhatsApp) mesmo se o navegador ainda não estiver pronto
-		if ac.recorder != nil {
-			ac.recorder.writePeer(pcm16)
 		}
 		// Se esta chamada tem IA ativa, encaminha o áudio para o Voice Gateway
 		if ac.aiSessionID != "" && s.mgr.aiGateway != nil {
@@ -281,15 +563,44 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 		if lkSess := livekitbridge.Default().GetSession(callID); lkSess != nil {
 			lkSess.PushPeerAudio(pcm16)
 		}
-		if ac.bridge == nil || ac.browserOpus == nil {
+		// diagnóstico: conta sempre (resumo no fim da chamada); log por frame só em debug.
+		n := atomic.AddUint64(&ac.peerAudioN, 1)
+		if sipDebugEnabled {
+			if n == 1 || n%500 == 0 {
+				s.log.Info("peer audio (WhatsApp->consumidor)", "call_id", callID, "frames", n,
+					"has_sip", ac.rtpBridge != nil, "has_ws", ac.wsBridge != nil, "has_webrtc", ac.bridge != nil, "samples", len(pcm16))
+			}
+		}
+		// grava o lado do peer (WhatsApp) mesmo se o consumidor ainda não estiver pronto
+		ac.recorder.writePeer(pcm16)
+		// espiões ouvem o áudio original (sem o ganho de volume do atendente)
+		ac.spies.feed(spySidePeer, pcm16)
+		// volume da chamada: ganho aplicado só no que vai para o consumidor
+		pcm16 = applyGain(pcm16, ac.volumeLevel())
+		// ponte SIP (G.711 u-law): recebe o PCM 16kHz direto (chamada SIP não usa WS/WebRTC).
+		if ac.rtpBridge != nil {
+			_ = ac.rtpBridge.WritePCM(pcm16)
+		}
+		// ponte WebSocket: envia PCM16 direto, sem Opus (menos CPU/latência).
+		if ws := ac.wsBridge; ws != nil {
+			if ws.WritePCM(pcm16) == nil {
+				atomic.AddUint64(&ac.toBrowserN, 1)
+			}
 			return
 		}
-		pcm48 := media.Upsample16to48(pcm16)
-		opus, err := ac.browserOpus.Encode(pcm48)
-		if err != nil || len(opus) == 0 {
-			return
+		// ponte WebRTC (pion): o navegador espera Opus/RTP.
+		if ac.bridge != nil && ac.browserOpus != nil {
+			pcm48 := media.Upsample16to48(pcm16)
+			opus, err := ac.browserOpus.Encode(pcm48)
+			if err != nil || len(opus) == 0 {
+				return
+			}
+			if ac.bridge.WriteOpus(opus, 60*time.Millisecond) == nil {
+				atomic.AddUint64(&ac.toBrowserN, 1)
+			}
+		} else if ac.rtpBridge == nil {
+			atomic.AddUint64(&ac.noBrowserN, 1)
 		}
-		_ = ac.bridge.WriteOpus(opus, 60*time.Millisecond)
 	}
 	cm.OnPeerVideo = func(au []byte) {
 		ac, ok := s.reg.get(callID)
@@ -300,11 +611,21 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 	}
 	cm.OnVideoUpgradeRequest = func(c *call.CallInfo) {
 		s.mgr.broker.emitVideoState(s.id, c.CallID, "upgrade-request", c.StateData.PeerVideoOn,
-			!c.StateData.VideoOff, c.StateData.VideoUpgradeIncoming, c.StateData.VideoUpgradeOutgoing)
+			!c.StateData.VideoOff, c.StateData.VideoUpgradeIncoming, c.StateData.VideoUpgradeOutgoing,
+			c.StateData.PeerVideoOrientation)
 	}
 	cm.OnVideoStateChanged = func(c *call.CallInfo) {
 		s.mgr.broker.emitVideoState(s.id, c.CallID, "state", c.StateData.PeerVideoOn,
-			!c.StateData.VideoOff, c.StateData.VideoUpgradeIncoming, c.StateData.VideoUpgradeOutgoing)
+			!c.StateData.VideoOff, c.StateData.VideoUpgradeIncoming, c.StateData.VideoUpgradeOutgoing,
+			c.StateData.PeerVideoOrientation)
+	}
+	cm.OnPeerMute = func(c *call.CallInfo) {
+		s.mgr.broker.emitCallAction(s.id, c.CallID, "peer-mute", c.StateData.PeerAudioMuted)
+		s.dispatchWebhook("call_peer_mute", map[string]any{"call_id": c.CallID, "muted": c.StateData.PeerAudioMuted})
+	}
+	cm.OnHandRaise = func(c *call.CallInfo) {
+		s.mgr.broker.emitCallAction(s.id, c.CallID, "peer-hand", c.StateData.PeerHandRaised)
+		s.dispatchWebhook("call_hand_raise", map[string]any{"call_id": c.CallID, "raised": c.StateData.PeerHandRaised})
 	}
 }
 
@@ -335,18 +656,85 @@ func (s *Session) callForEvent(from types.JID, data *waBinary.Node) (*activeCall
 	return s.reg.get(callID)
 }
 
+// ringTimeoutSecs: segundos até expirar uma chamada de entrada que fica tocando
+// e NUNCA recebe encerramento do WhatsApp (perdida/cancelada antes de conectar,
+// queda de rede). Sem isso a chamada ficava pendurada pra sempre, entupindo o
+// limite (WACALLS_MAX_CALLS) e fazendo novas chamadas serem recusadas sozinhas —
+// só um restart do processo liberava. 0 desliga o timeout.
+var ringTimeoutSecs = envInt("WACALLS_RING_TIMEOUT_SECONDS", 60)
+
 func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 	node := wrapCall(evt.From, evt.Data)
 	callID := callIDFromNode(node)
 	if callID == "" {
 		return
 	}
-	if max := s.mgr.maxCalls; max > 0 && s.reg.count() >= max {
+	// Convite de chamada em GRUPO (somos membro do grupo que outro número ligou):
+	// não é chamada 1:1 — não cria call, não responde preaccept, não emite
+	// "incoming" nem arma reject por timeout. Ver isGroupCallOffer.
+	if g := groupJIDFromOffer(node); g != "" {
+		s.log.Info("convite de chamada em grupo recebido; ignorado no fluxo 1:1",
+			"call_id", callID, "from", evt.From.String(), "group_jid", g)
+		return
+	}
+	if max := s.mgr.maxCalls; max > 0 && s.activeCallCount() >= max {
 		s.rejectOffer(ctx, node, evt.From)
 		return
 	}
 	cm := s.createCall(callID, s.getRecording())
-	cm.HandleCallOffer(ctx, node, evt.From)
+	// O whatsmeow engole panic do handler de evento (logger Noop): sem isto a
+	// chamada ficaria no registro sem timer de toque (chamada fantasma ocupando
+	// vaga de WACALLS_MAX_CALLS).
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("panic ao tratar oferta de chamada; descartando", "call_id", callID,
+				"panic", r, "stack", string(debug.Stack()))
+			s.removeCall(callID)
+			s.mgr.broker.endCall(callID, "error")
+		}
+	}()
+	// telefone real do chamador: o offer traz caller_pn em CallCreatorAlt quando o
+	// creator é LID; ou o próprio CallCreator já é PN. Evita "desconhecido" sem
+	// depender do mapa local de LID (bug 01/10).
+	callerPn := ""
+	if evt.CallCreator.Server == types.DefaultUserServer {
+		callerPn = evt.CallCreator.User
+	} else if evt.CallCreatorAlt.Server == types.DefaultUserServer {
+		callerPn = evt.CallCreatorAlt.User
+	}
+	cm.HandleCallOffer(ctx, node, evt.From, callerPn)
+	s.armRingTimeout(callID)
+}
+
+// armRingTimeout agenda a expiração da chamada tocando (ver ringTimeoutSecs). É
+// cancelado quando a chamada é atendida (OnStateChange ativo) ou encerra
+// (removeCall/drain param o timer).
+func (s *Session) armRingTimeout(callID string) {
+	if ringTimeoutSecs <= 0 {
+		return
+	}
+	t := time.AfterFunc(time.Duration(ringTimeoutSecs)*time.Second, func() {
+		s.expireRingingCall(callID)
+	})
+	s.reg.setRingTimer(callID, t)
+}
+
+// expireRingingCall encerra uma chamada que ficou tocando além do timeout sem
+// nunca ter sido atendida nem recebido encerramento. Recusa no WhatsApp, avisa
+// TODOS os assinantes (call-ended) e libera a vaga.
+func (s *Session) expireRingingCall(callID string) {
+	ac, ok := s.reg.get(callID)
+	if !ok {
+		return // já encerrou normalmente
+	}
+	if ac.answered.Load() {
+		return // atendida (corrida com o timer): não expira
+	}
+	s.log.Info("chamada expirada por timeout de toque (nunca recebeu encerramento do WhatsApp)",
+		"call_id", callID, "timeout_s", ringTimeoutSecs)
+	_ = ac.cm.RejectCall(s.mgr.appCtx, callID, core.EndCallReasonTimeout)
+	s.removeCall(callID)
+	s.mgr.broker.endCall(callID, string(core.EndCallReasonTimeout))
 }
 
 func (s *Session) rejectOffer(ctx context.Context, node *waBinary.Node, from types.JID) {
@@ -358,8 +746,13 @@ func (s *Session) rejectOffer(ctx context.Context, node *waBinary.Node, from typ
 	if creator == "" {
 		creator = from.String()
 	}
-	reject := signaling.BuildRejectStanza(from, info.CallID, wanode.MustJID(creator))
-	_ = wa.NewSocket(s.client).SendNode(ctx, reject)
+	sock := wa.NewSocket(s.client)
+	own := sock.OwnLID()
+	if from.Server == types.DefaultUserServer {
+		own = sock.OwnPN()
+	}
+	reject := signaling.BuildRejectStanza(from, info.CallID, wanode.MustJID(creator), own)
+	_ = sock.SendNode(ctx, reject)
 	s.log.Info("inbound call rejected: session at capacity", "call_id", info.CallID)
 }
 
@@ -393,10 +786,24 @@ func (s *Session) handleEvent(rawEvt any) {
 		s.mu.Lock()
 		s.downAlerted = false
 		s.mu.Unlock()
-		// always_online: mantém a presença sempre disponível (reenvia a cada reconexão).
-		if s.getChatwoot().AlwaysOnline {
-			go func() { _ = s.client.SendPresence(ctx, types.PresenceAvailable) }()
+		// Marca o dispositivo como ativo no WhatsApp (atualiza a "última sessão
+		// ativa"). Sem enviar presença available, o WhatsApp trata o companion
+		// como inativo e agenda a remoção por inatividade ("Será desconectado
+		// hoje"), mesmo com o bridge conectado 24/7. No primeiro pareamento o
+		// pushname pode não ter chegado ainda (SendPresence -> ErrNoPushName);
+		// nesse caso o reenvio ocorre no evento PushNameSetting abaixo.
+		go s.keepPresenceActive(ctx)
+		s.refreshMessageCappingSoon(15 * time.Second)
+	case *events.AppStateSyncComplete:
+		// Pareamento novo: o pushname real só chega no full sync do
+		// critical_block, que não emite PushNameSetting.
+		if evt.Name == appstate.WAPatchCriticalBlock {
+			go s.keepPresenceActive(ctx)
 		}
+	case *events.PushNameSetting:
+		// O pushname chegou (às vezes depois do Connected): reenvia a presença,
+		// pois SendPresence falha enquanto o nome não está no store.
+		go s.keepPresenceActive(ctx)
 	case *events.LoggedOut:
 		s.setAuth(AuthSnapshot{State: "logged_out", Paired: false})
 		go s.notifyDisconnected("desconectada (o aparelho desvinculou este dispositivo)",
@@ -410,23 +817,48 @@ func (s *Session) handleEvent(rawEvt any) {
 	case *events.ClientOutdated:
 		go s.notifyDisconnected("recusada pelo WhatsApp: cliente desatualizado",
 			"É necessário atualizar o AstraCalls. Avise o suporte técnico.")
+	case *events.NotifyAccountReachoutTimelock:
+		// Restrição/time-lock (shadow-ban 463): o WhatsApp limita o alcance do número
+		// (mensagem/chamada "somem" em silêncio). Único sinal programático da restrição.
+		go s.handleReachoutTimelock(evt)
+		s.refreshMessageCappingSoon(2 * time.Second)
 	case *events.Message:
 		switch {
+		case isMetaAIEvent(evt):
+			s.handleMetaAIEvent(evt) // conversa com a Meta AI: fora do Chatwoot/webhook
 		case evt.Message.GetPollUpdateMessage() != nil:
 			go s.handleIncomingPollVote(evt) // voto em enquete (decodifica + encaminha)
 		case evt.Message.GetEncEventResponseMessage() != nil:
 			go s.handleIncomingEventResponse(evt) // RSVP de evento (decodifica + encaminha)
 		case evt.Message.GetReactionMessage() != nil || evt.Message.GetEncReactionMessage() != nil:
 			go s.handleIncomingReaction(evt) // reação (emoji) numa mensagem
+		case evt.Message.GetSecretEncryptedMessage() != nil:
+			go s.handleIncomingSecretEdit(evt) // edição criptografada (decifra + reflete)
+		case isRevokeMessage(evt.Message):
+			go s.handleIncomingRevoke(evt) // mensagem apagada p/ todos -> evento `deleted`
 		default:
 			s.storeMessageEvent(evt)
-			s.dispatchWebhook("message", summarizeMessage(evt))
+			s.dispatchWebhook("message", s.messagePayload(evt))
+			// resposta de formulário nativo do app Business → evento com os campos
+			if ir := evt.Message.GetInteractiveResponseMessage(); ir != nil && !evt.Info.IsFromMe {
+				if fr, ok := parseNativeFormResponse(ir); ok {
+					s.dispatchWebhook("form_response", map[string]any{
+						"source": "native", "from": s.callPeerOut(evt.Info.Sender.String()), "messageId": evt.Info.ID,
+						"flowId": fr.FlowID, "flowName": fr.FlowName, "flowToken": fr.FlowToken,
+						"title": fr.Title, "answers": fr.Answers, "fields": fr.Fields,
+					})
+				}
+			}
 			go s.chatwootPushIncoming(evt)
 			s.maybeMarkRead(ctx, evt)
 		}
 	case *events.HistorySync:
-		// conversas antigas que o WhatsApp envia ao parear -> importa pro Chatwoot
-		go s.importHistorySync(evt.Data)
+		// conversas antigas que o WhatsApp envia ao parear: grava no histórico (base
+		// das rotas de chats e das âncoras do import sob demanda) e importa pro Chatwoot
+		go func() {
+			s.storeHistorySync(evt.Data)
+			s.importHistorySync(evt.Data)
+		}()
 	case *events.GroupInfo:
 		// entrou/saiu/promoveu no grupo -> webhook + nota no Chatwoot
 		go s.handleGroupSystemEvent(evt)
@@ -471,13 +903,52 @@ func (s *Session) handleUnknownCall(ctx context.Context, evt *events.UnknownCall
 	if evt.Node == nil {
 		return
 	}
+	// Chamada em GRUPO (experimental): eventos de controle (group_update/enc_rekey)
+	// não entram no registro de chamadas 1:1 e podem não ter callID no formato do
+	// callIDFromNode — por isso roteamos ANTES do early-return. O manager decide.
+	if s.routeGroupUnknownCall(ctx, evt.Node) {
+		return
+	}
 	callID := callIDFromNode(evt.Node)
 	if callID == "" {
 		return
 	}
-	if ac, ok := s.reg.get(callID); ok {
+	ac, ok := s.reg.get(callID)
+	if !ok {
+		return
+	}
+	// O whatsmeow só emite CallTerminate/CallReject tipado quando o <call> tem UM
+	// filho só; quando a chamada é atendida/encerrada em outro device (ex.: o
+	// celular), o WhatsApp às vezes manda o <terminate>/<reject> junto com outros
+	// nós (relaylatency etc.), e isso cai aqui como UnknownCallEvent — antes era
+	// ignorado, então a chamada nunca encerrava (ringtone preso nos atendentes e
+	// vaga presa no limite de chamadas). Agora tratamos como terminal.
+	if nodeHasTerminalCall(evt.Node) {
+		s.log.Info("call encerrada em outro device (terminal via UnknownCallEvent)", "call_id", callID)
+		ac.cm.HandleCallTerminate(evt.Node) // → OnEnded → broker.endCall (avisa TODOS) + removeCall
+		return
+	}
+	// Roteia por tipo de nó interno: mute_v2 e raise_hand (portados do zapo) têm
+	// handlers próprios; o resto segue pro tratamento de vídeo.
+	switch info := signaling.ExtractNodeInfo(evt.Node); {
+	case info != nil && info.Tag == "mute_v2":
+		ac.cm.HandleMuteV2(ctx, evt.Node)
+	case info != nil && (info.Tag == "user_action" || info.Tag == "raise_hand"):
+		ac.cm.HandleRaiseHand(ctx, evt.Node)
+	default:
 		ac.cm.HandleVideoState(ctx, evt.Node)
 	}
+}
+
+// nodeHasTerminalCall diz se um <call> traz um <terminate> ou <reject> entre os
+// filhos (a chamada saiu do estado tocando: atendida/recusada/encerrada alhures).
+func nodeHasTerminalCall(node *waBinary.Node) bool {
+	for _, c := range node.GetChildren() {
+		if c.Tag == "terminate" || c.Tag == "reject" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Session) connect(ctx context.Context) error {
@@ -553,7 +1024,10 @@ func (s *Session) startPhonePairing(ctx context.Context, phone string) (string, 
 	if err := s.client.Connect(); err != nil {
 		return "", err
 	}
-	code, err := s.client.PairPhone(ctx, phone, true, whatsmeow.PairClientChrome, "AstraCalls")
+	// O nome de exibição PRECISA ser "Navegador (SO)" com navegador/SO comuns: o
+	// servidor valida e devolve <error code="400" text="bad-request"/> pra
+	// qualquer outra coisa (era "AstraCalls" e o código nunca era gerado).
+	code, err := s.client.PairPhone(ctx, phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
 		return "", err
 	}
@@ -619,15 +1093,36 @@ func (s *Session) notifyDisconnected(reason, action string) {
 }
 
 func (s *Session) info() SessionInfo {
-	s.mu.Lock()
-	a := s.auth
-	rec := s.recording
-	s.mu.Unlock()
 	jid := ""
 	if id := s.client.Store.ID; id != nil {
 		jid = id.String()
 	}
-	return SessionInfo{ID: s.id, Name: s.name, JID: jid, State: a.State, Paired: a.Paired || jid != "", Recording: rec}
+	s.mu.Lock()
+	a := s.auth
+	rec := s.recording
+	if jid != "" {
+		s.lastJID = jid // enquanto conectado, memoriza o número atual
+	}
+	last := s.lastJID
+	extEnabled := s.SIPExtEnabled
+	extHost := s.SIPExtHost
+	extPort := s.SIPExtPort
+	extUser := s.SIPExtUser
+	extPass := s.SIPExtPass
+	extDest := s.SIPExtDest
+	extProxy := s.SIPExtProxy
+	inboundMode := s.SIPAgent.mode()
+	extStatus := s.sipExtStatus
+	extErr := s.sipExtError
+	s.mu.Unlock()
+	return SessionInfo{
+		ID: s.id, Name: s.name, JID: jid, LastJID: last, State: a.State,
+		Paired: a.Paired || jid != "", Recording: rec,
+		SIPUser: s.SIPUser, SIPPass: s.SIPPass, SIPURL: s.SIPURL,
+		SIPExtEnabled: extEnabled, SIPExtHost: extHost, SIPExtPort: extPort,
+		SIPExtUser: extUser, SIPExtPass: extPass, SIPExtDest: extDest, SIPExtProxy: extProxy,
+		SIPExtStatus: extStatus, SIPExtError: extErr, SIPExtInboundMode: inboundMode,
+	}
 }
 
 func (s *Session) setBridge(callID string, b *Bridge, oc media.Codec) {
@@ -658,7 +1153,11 @@ func (s *Session) removeCall(callID string) {
 	if ac.aiSessionID != "" && s.mgr.aiGateway != nil {
 		s.mgr.aiGateway.StopAISession(ac.aiSessionID, "call_ended")
 	}
+	s.log.Info("call media stats (navegador)", "call_id", callID,
+		"peer_frames", atomic.LoadUint64(&ac.peerAudioN), "to_browser", atomic.LoadUint64(&ac.toBrowserN),
+		"no_bridge", atomic.LoadUint64(&ac.noBrowserN), "webrtc", ac.bridge != nil, "ws", ac.wsBridge != nil)
 	s.finalizeRecording(ac)
+	ac.spies.closeAll()
 	if ac.bridge != nil {
 		ac.bridge.Close()
 	}
@@ -667,6 +1166,9 @@ func (s *Session) removeCall(callID string) {
 	}
 	if ac.browserOpus != nil {
 		ac.browserOpus.Close()
+	}
+	if ac.rtpBridge != nil {
+		ac.rtpBridge.Close()
 	}
 }
 
@@ -705,6 +1207,7 @@ func (s *Session) teardownAllCalls() {
 	for _, ac := range s.reg.drain() {
 		_ = ac.cm.EndCall(context.Background(), core.EndCallReasonUserEnded)
 		s.finalizeRecording(ac)
+		ac.spies.closeAll()
 		if ac.bridge != nil {
 			ac.bridge.Close()
 		}
@@ -714,6 +1217,15 @@ func (s *Session) teardownAllCalls() {
 		if ac.browserOpus != nil {
 			ac.browserOpus.Close()
 		}
+	}
+}
+
+// wsCallEvent envia um evento de ciclo de vida ao consumidor da ponte WebSocket
+// da chamada (só surte efeito se ele abriu o socket com ?events=1). No-op quando
+// não há ponte WS ativa naquela chamada.
+func (s *Session) wsCallEvent(callID string, ev map[string]any) {
+	if ac, ok := s.reg.get(callID); ok && ac.wsBridge != nil {
+		ac.wsBridge.SendEvent(ev)
 	}
 }
 
@@ -746,7 +1258,19 @@ func (s *Session) replaceClient(client *whatsmeow.Client) {
 	s.teardownAllCalls()
 	s.client.Disconnect()
 	s.client = client
+	configureClient(client)
 	client.AddEventHandler(s.handleEvent)
+}
+
+// unifiedSessionInterval é o intervalo mínimo entre envios do "unified_session"
+// ao conectar. O WhatsApp Web manda esse sinal a cada conexão (além do
+// pareamento e da presença available, que o whatsmeow já cobre); sem ele o
+// aparelho foge do padrão de um cliente oficial. 0 desliga o envio na conexão.
+var unifiedSessionInterval = time.Duration(envInt("WACALLS_UNIFIED_SESSION_MINUTES", 5)) * time.Minute
+
+// configureClient aplica as opções do whatsmeow comuns a todo client de sessão.
+func configureClient(client *whatsmeow.Client) {
+	client.UnifiedSessionInterval = unifiedSessionInterval
 }
 
 func (s *Session) shutdown() {
@@ -767,5 +1291,152 @@ func mapStatus(state core.CallState) CallStatus {
 		return StatusStarting
 	default:
 		return StatusRinging
+	}
+}
+
+// sipStartCall dispara uma chamada WhatsApp de saída a partir de um INVITE SIP.
+func (s *Session) sipStartCall(ctx context.Context, phone string, isVideo bool) (string, error) {
+	phone = strings.TrimSpace(phone)
+	phone = strings.TrimPrefix(phone, "+")
+	var cleaned strings.Builder
+	for _, c := range phone {
+		if c >= '0' && c <= '9' {
+			cleaned.WriteRune(c)
+		}
+	}
+	peer := types.NewJID(cleaned.String(), types.DefaultUserServer)
+	// chamada originada por SIP: grava conforme o modo de gravação da sessão.
+	return s.startOutgoing(ctx, peer, isVideo, false)
+}
+
+// sipExtConfig é um snapshot da configuração do modelo 2 (registro em PBX externo).
+type sipExtConfig struct {
+	Enabled bool
+	Host    string
+	Port    int
+	User    string
+	Pass    string
+	Dest    string
+	Proxy   string // outbound proxy (host[:porta]); vazio = usa Host
+	Agent   sipAgentOpts
+}
+
+// Modos do INVITE entrante (campo inboundMode da config SIP da sessão).
+const (
+	sipInboundOriginate = "originate" // padrão: disca no WhatsApp p/ o número do Request-URI
+	sipInboundAgent     = "agent"     // atende e entrega ao agente de voz (SSE + WS pcm16)
+	sipInboundAuto      = "auto"      // agent se ligaram p/ o próprio ramal; senão originate
+)
+
+// sipAgentOpts são as opções extras do modelo 2 (persistidas como JSON em
+// sip_ext_opts): modo agente e o usuário de autenticação.
+type sipAgentOpts struct {
+	// AuthUser é o usuário do digest quando difere do ramal (3CX: "Authentication
+	// ID"; alguns provedores: "auth username"). Vazio = usa o próprio ramal.
+	AuthUser    string `json:"authUser,omitempty"`
+	InboundMode string `json:"inboundMode,omitempty"`
+	AutoAnswer  bool   `json:"agentAutoAnswer,omitempty"`
+	RingTimeout int    `json:"agentRingTimeoutSeconds,omitempty"`
+}
+
+// authUser é o usuário do digest: o Auth ID, se informado, senão o ramal.
+func (c sipExtConfig) authUser() string {
+	if u := strings.TrimSpace(c.Agent.AuthUser); u != "" {
+		return u
+	}
+	return c.User
+}
+
+func (o sipAgentOpts) mode() string {
+	switch o.InboundMode {
+	case sipInboundAgent, sipInboundAuto:
+		return o.InboundMode
+	}
+	return sipInboundOriginate
+}
+
+func (o sipAgentOpts) ringTimeout() time.Duration {
+	if o.RingTimeout > 0 {
+		return time.Duration(o.RingTimeout) * time.Second
+	}
+	if ringTimeoutSecs > 0 {
+		return time.Duration(ringTimeoutSecs) * time.Second
+	}
+	return 60 * time.Second
+}
+
+func (s *Session) sipExtSnapshot() sipExtConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return sipExtConfig{
+		Enabled: s.SIPExtEnabled, Host: s.SIPExtHost, Port: s.SIPExtPort,
+		User: s.SIPExtUser, Pass: s.SIPExtPass, Dest: s.SIPExtDest, Proxy: s.SIPExtProxy,
+		Agent: s.SIPAgent,
+	}
+}
+
+func (s *Session) setSIPExt(c sipExtConfig) {
+	s.mu.Lock()
+	s.SIPExtEnabled = c.Enabled
+	s.SIPExtHost = c.Host
+	s.SIPExtPort = c.Port
+	s.SIPExtUser = c.User
+	s.SIPExtPass = c.Pass
+	s.SIPExtDest = c.Dest
+	s.SIPExtProxy = c.Proxy
+	s.SIPAgent = c.Agent
+	s.mu.Unlock()
+}
+
+func (s *Session) setSIPExtStatus(state, errMsg string) {
+	s.mu.Lock()
+	s.sipExtStatus = state
+	s.sipExtError = errMsg
+	s.mu.Unlock()
+}
+
+// activeCallCount soma as chamadas WhatsApp e as do modo agente SIP da sessão
+// (as duas dividem o limite WACALLS_MAX_CALLS).
+func (s *Session) activeCallCount() int {
+	n := s.reg.count()
+	if s.mgr != nil && s.mgr.sipAgentCount != nil {
+		n += s.mgr.sipAgentCount(s.id)
+	}
+	return n
+}
+
+func (s *Session) terminateCallByID(callID string) {
+	ac, ok := s.reg.get(callID)
+	if !ok {
+		return
+	}
+	_ = ac.cm.EndCall(context.Background(), core.EndCallReasonUserEnded)
+}
+
+// declineRingingCall encerra no WhatsApp uma chamada que o ramal SIP recusou
+// (486/603) ou não atendeu. Ainda tocando, precisa de <reject>: o <terminate> do
+// EndCall é ignorado antes do aceite e o celular de quem ligou seguia chamando.
+func (s *Session) declineRingingCall(callID string, reason core.EndCallReason) {
+	ac, ok := s.reg.get(callID)
+	if !ok {
+		return
+	}
+	if ac.answered.Load() {
+		_ = ac.cm.EndCall(context.Background(), core.EndCallReasonUserEnded)
+		return
+	}
+	_ = ac.cm.RejectCall(s.mgr.appCtx, callID, reason)
+	s.removeCall(callID)
+	s.mgr.broker.endCall(callID, string(reason))
+}
+
+func (s *Session) setRTPBridge(callID string, b *SIPRTPBridge) {
+	oldB, found := s.reg.setRTPBridge(callID, b)
+	if !found {
+		b.Close()
+		return
+	}
+	if oldB != nil {
+		oldB.Close()
 	}
 }

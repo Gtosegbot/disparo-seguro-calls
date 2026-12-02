@@ -60,9 +60,11 @@ type ChatwootConfig struct {
 	// com o nome do atendente prefixado (*Nome*\n...). O nome NÃO fica salvo na conversa
 	// do Chatwoot, é adicionado só na hora de enviar. Paridade com o signMsg da Evolution.
 	SignMsg bool `json:"sign_msg"`
-	// AlwaysOnline: mantém a presença da conta sempre como "online" (envia presença
-	// disponível a cada (re)conexão). ReadMessages: confirma leitura automática das
-	// mensagens recebidas (envia recibo de leitura ao receber).
+	// AlwaysOnline: mantido por compatibilidade. A presença "available" agora é
+	// enviada por padrão em toda (re)conexão e reforçada periodicamente, para o
+	// WhatsApp não remover o dispositivo por inatividade — independente deste flag.
+	// ReadMessages: confirma leitura automática das mensagens recebidas (envia
+	// recibo de leitura ao receber).
 	AlwaysOnline bool `json:"always_online"`
 	ReadMessages bool `json:"read_messages"`
 	// MirrorAPI: quando true, as mensagens enviadas pela API do AstraCalls (ex.: n8n)
@@ -88,6 +90,16 @@ const (
 
 func (c ChatwootConfig) valid() bool {
 	return c.URL != "" && c.AccountID != 0 && c.AccountToken != "" && c.InboxID != 0
+}
+
+// chatwootHost normaliza a origem/URL de um Chatwoot para comparação ("host[:porta]"
+// minúsculo). Vazio se não der para extrair.
+func chatwootHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host)
 }
 
 func (c ChatwootConfig) base() string {
@@ -122,30 +134,84 @@ func (c ChatwootConfig) req(method, path string, body any) (map[string]any, int,
 
 // ---------- WhatsApp -> Chatwoot (entrada) ----------
 
-// realPhone devolve o telefone real (PN). Se o JID for um LID, tenta converter
-// via store; senão devolve o próprio user.
-func (s *Session) realPhone(jid types.JID) string {
+// resolvedPhone devolve o telefone real (PN) e resolved=true quando ele foi de
+// fato apurado. Para um LID sem PN conhecido no store devolve ("", false) — NÃO
+// devolve o número cru do LID, que não é um telefone e não pode virar
+// phone_number de contato no Chatwoot.
+func (s *Session) resolvedPhone(jid types.JID) (string, bool) {
 	if jid.User == "" {
-		return ""
+		return "", false
 	}
 	if jid.Server == types.DefaultUserServer {
-		return jid.User
+		return jid.User, true
 	}
 	if pn, err := s.client.Store.LIDs.GetPNForLID(context.Background(), jid); err == nil && pn.User != "" {
-		return pn.User
+		return pn.User, true
+	}
+	return "", false
+}
+
+// realPhone devolve o telefone real (PN). Se o JID for um LID não resolvível,
+// cai no próprio user (usado só para EXIBIÇÃO — widget/label; nunca para gravar
+// phone_number). Para chavear contato no Chatwoot use resolvedPhone/directIdentity.
+func (s *Session) realPhone(jid types.JID) string {
+	if p, ok := s.resolvedPhone(jid); ok {
+		return p
 	}
 	return jid.User
+}
+
+// directIdentity resolve, para uma conversa 1:1, a identidade do contato no
+// Chatwoot: o telefone real (PN), o identifier principal, um identifier
+// alternativo (o JID @lid, para reencontrar um contato criado antes de o número
+// resolver) e se o telefone foi de fato apurado. Quando não foi (LID sem PN),
+// resolved=false e o contato é chaveado pelo próprio JID @lid, SEM telefone falso.
+func (s *Session) directIdentity(chat, alt types.JID) (phone, chatID, altID string, resolved bool) {
+	if chat.Server == types.DefaultUserServer {
+		return chat.User, chat.User + "@" + types.DefaultUserServer, "", true
+	}
+	// chat é @lid: guarda o JID como identifier alternativo p/ backfill posterior.
+	altID = chat.String()
+	if alt.Server == types.DefaultUserServer && alt.User != "" {
+		return alt.User, alt.User + "@" + types.DefaultUserServer, altID, true
+	}
+	if p, ok := s.resolvedPhone(chat); ok {
+		return p, p + "@" + types.DefaultUserServer, altID, true
+	}
+	// não resolvido: chaveia pelo próprio LID, sem telefone.
+	return "", chat.String(), "", false
 }
 
 // resolvePeer converte o JID cru do peer de uma chamada (que costuma vir como
 // LID) no telefone real (PN) e, quando o contato é conhecido, no nome — para a
 // UI/widget mostrarem algo legível em vez de "123@lid" (issue #9).
+// callPeerOut devolve o identificador do peer que PODE sair em eventos/records de
+// chamada (SSE incoming/call): o telefone real (PN) quando resolvível, ou VAZIO.
+// NUNCA o LID cru — o widget/integração faz `phone || peer` e usaria o LID como
+// telefone, criando contato lixo (bug 01/10). Com peer vazio vira "desconhecido".
+func (s *Session) callPeerOut(peerJidStr string) string {
+	jid, err := types.ParseJID(peerJidStr)
+	if err != nil {
+		return ""
+	}
+	if p, ok := s.resolvedPhone(jid); ok {
+		return p
+	}
+	return ""
+}
+
 func (s *Session) resolvePeer(jidStr string) (phone, name string) {
 	jid, err := types.ParseJID(jidStr)
 	if err != nil {
-		return jidStr, ""
+		return "", ""
 	}
-	phone = s.realPhone(jid)
+	// SÓ telefone real (PN). Se for um LID não resolvível, phone fica VAZIO — NUNCA
+	// os dígitos do LID. Senão o integrador (AstraChat) cria contato com número lixo
+	// a partir do evento de ligação (bug reportado 01/10: contatos +63.../+226...).
+	// O JID cru segue no campo `peer` do evento p/ a UI exibir algo legível.
+	if p, ok := s.resolvedPhone(jid); ok {
+		phone = p
+	}
 	// tenta o nome tanto pelo JID original quanto pelo JID de telefone (os
 	// contatos costumam estar indexados pelo PN, não pelo LID).
 	lookup := []types.JID{jid}
@@ -192,7 +258,7 @@ func (s *Session) chatwootAlert(text string) {
 		s.log.Error("chatwoot: alerta — ensure conversation falhou", "err", err)
 		return
 	}
-	if err := cfg.postText(convID, text, cwIncoming, sourceID, "", 0); err != nil {
+	if err := cfg.postText(convID, text, cwIncoming, sourceID, "", 0, nil); err != nil {
 		s.log.Error("chatwoot: alerta — post falhou", "err", err)
 	}
 }
@@ -213,6 +279,12 @@ func (s *Session) shouldMirrorOwn(msgID string, cfg ChatwootConfig) bool {
 func (s *Session) chatwootPushIncoming(evt *events.Message) {
 	cfg := s.getChatwoot()
 	if !cfg.valid() {
+		return
+	}
+	// Mensagem interna do protocolo (o celular da própria conta responde a
+	// pedido de reenvio, compartilha chaves, avisa sync de histórico): não é
+	// conversa. A edição também vem como ProtocolMessage e segue normal.
+	if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() != waE2E.ProtocolMessage_MESSAGE_EDIT {
 		return
 	}
 	if evt.Info.IsFromMe {
@@ -253,51 +325,43 @@ const mirrorDeviceTitle = "📲 Enviado pelo aparelho:\n"
 // Não é reenviado ao contato (nota privada não dispara o webhook de saída).
 func (s *Session) chatwootMirrorOwn(cfg ChatwootConfig, evt *events.Message) {
 	chat := evt.Info.Chat // numa msg from_me 1:1, o Chat é o destinatário
-	phone := chat.User
-	if chat.Server != types.DefaultUserServer {
-		if evt.Info.RecipientAlt.Server == types.DefaultUserServer && evt.Info.RecipientAlt.User != "" {
-			phone = evt.Info.RecipientAlt.User
-		} else {
-			phone = s.realPhone(chat)
-		}
+	phone, chatID, altID, _ := s.directIdentity(chat, evt.Info.RecipientAlt)
+	name := phone
+	if name == "" {
+		name = chat.User
 	}
-	avatar := ""
-	if pp, perr := s.client.GetProfilePictureInfo(context.Background(), chat, nil); perr == nil && pp != nil {
-		avatar = pp.URL
-	}
+	avatar := s.cachedAvatar(chat)
 	j := deliverContent(evt, mirrorDeviceTitle, true)
-	j.ChatID = phone + "@" + types.DefaultUserServer
+	j.ChatID = chatID
 	j.Phone = phone
-	j.Name = phone
+	j.AltID = altID
+	j.Name = name
 	j.Avatar = avatar
 	s.chatwootSend(cfg, j)
 }
 
 // chatwootPushDirect trata a conversa 1:1 (comportamento original).
 func (s *Session) chatwootPushDirect(cfg ChatwootConfig, evt *events.Message) {
-	// telefone real (PN), nunca o LID
+	// telefone real (PN), nunca o LID cru
 	chat := evt.Info.Chat
-	phone := chat.User
-	if chat.Server != types.DefaultUserServer {
-		if evt.Info.SenderAlt.Server == types.DefaultUserServer && evt.Info.SenderAlt.User != "" {
-			phone = evt.Info.SenderAlt.User
-		} else {
-			phone = s.realPhone(chat)
-		}
-	}
+	phone, chatID, altID, _ := s.directIdentity(chat, evt.Info.SenderAlt)
 	name := evt.Info.PushName
 	if name == "" {
 		name = phone
+		if name == "" {
+			name = chat.User
+		}
 	}
-	avatar := ""
-	if pp, perr := s.client.GetProfilePictureInfo(context.Background(), evt.Info.Chat, nil); perr == nil && pp != nil {
-		avatar = pp.URL
-	}
+	avatar := s.cachedAvatar(evt.Info.Chat)
 	j := deliverContent(evt, "", false)
-	j.ChatID = phone + "@" + types.DefaultUserServer
+	j.ChatID = chatID
 	j.Phone = phone
+	j.AltID = altID
 	j.Name = name
 	j.Avatar = avatar
+	// origem de anúncio (Click to WhatsApp): registra como nota privada p/ o
+	// atendente saber de qual campanha o contato veio.
+	j.Referral = messageReferral(evt.Message)
 	s.chatwootSend(cfg, j)
 }
 
@@ -315,7 +379,43 @@ func (s *Session) chatwootPushGroup(cfg ChatwootConfig, evt *events.Message) {
 	j.ChatID = chatID
 	j.Name = name
 	j.Avatar = avatar
+	j.Attrs = s.groupAuthorAttrs(evt.Info.Sender, evt.Info.SenderAlt, evt.Info.PushName)
 	s.chatwootSend(cfg, j)
+}
+
+// groupAuthorAttrs monta os content_attributes que identificam QUEM falou numa
+// mensagem de grupo (pedido do AstraChat: preencher a lista de participantes em
+// tempo real e permitir menção de volta). wa_participant = JID de envio (pode ser
+// @lid), wa_participant_phone = telefone real ou "" (nunca os dígitos do LID),
+// wa_participant_lid = LID quando conhecido, wa_participant_name = pushName.
+func (s *Session) groupAuthorAttrs(sender, alt types.JID, pushName string) map[string]any {
+	if sender.IsEmpty() {
+		return nil
+	}
+	phone := ""
+	lid := ""
+	for _, j := range []types.JID{sender, alt} {
+		if j.IsEmpty() {
+			continue
+		}
+		if p, ok := s.resolvedPhone(j); ok && phone == "" {
+			phone = p
+		}
+		if j.Server == types.HiddenUserServer && lid == "" {
+			lid = j.ToNonAD().String()
+		}
+	}
+	if lid == "" && sender.Server == types.DefaultUserServer {
+		if l, err := s.client.Store.LIDs.GetLIDForPN(context.Background(), sender); err == nil && l.User != "" {
+			lid = l.ToNonAD().String()
+		}
+	}
+	return map[string]any{
+		"wa_participant":       sender.ToNonAD().String(),
+		"wa_participant_phone": phone,
+		"wa_participant_lid":   lid,
+		"wa_participant_name":  pushName,
+	}
 }
 
 // chatwootMirrorOwnGroup espelha, como NOTA PRIVADA na conversa do grupo, uma
@@ -331,6 +431,9 @@ func (s *Session) chatwootMirrorOwnGroup(cfg ChatwootConfig, evt *events.Message
 	j.ChatID = chatID
 	j.Name = name
 	j.Avatar = avatar
+	if s.client.Store.ID != nil {
+		j.Attrs = s.groupAuthorAttrs(s.client.Store.ID.ToNonAD(), s.client.Store.LID.ToNonAD(), author)
+	}
 	s.chatwootSend(cfg, j)
 }
 
@@ -344,9 +447,7 @@ func (s *Session) groupJobTarget(group types.JID) (chatID, name, avatar string) 
 	if gi, err := s.client.GetGroupInfo(context.Background(), group); err == nil && gi.Name != "" {
 		name = gi.Name
 	}
-	if pp, perr := s.client.GetProfilePictureInfo(context.Background(), group, nil); perr == nil && pp != nil {
-		avatar = pp.URL
-	}
+	avatar = s.cachedAvatar(group)
 	return
 }
 
@@ -381,19 +482,47 @@ func (s *Session) chatwootPushChannel(cfg ChatwootConfig, evt *events.Message) {
 // cliente do WhatsApp (usado apenas para re-baixar a mídia). É o que persiste na
 // fila de reentrega quando o Chatwoot está fora do ar.
 type cwJob struct {
-	ChatID    string          `json:"chatId"`    // identifier do contato no Chatwoot (telefone@..., JID de grupo/canal)
-	Phone     string          `json:"phone"`     // telefone p/ busca do contato (vazio em grupo/canal)
-	Name      string          `json:"name"`      // nome do contato
-	Avatar    string          `json:"avatar"`    // URL do avatar (best-effort)
-	Prefix    string          `json:"prefix"`    // prefixo colado antes do texto (autor em grupo, título de espelho)
-	Private   bool            `json:"private"`   // nota privada (espelho do que saiu por fora)
-	Text      string          `json:"text"`      // texto final já formatado
-	SourceID  string          `json:"sourceId"`  // = ID da msg do WhatsApp; idempotência no Chatwoot (dedup na reentrega)
-	InReplyTo string          `json:"inReplyTo"` // ID da msg citada (resposta)
-	MsgRaw    json.RawMessage `json:"msg,omitempty"` // protojson da mensagem; presente só quando há mídia p/ re-baixar
+	ChatID    string          `json:"chatId"`             // identifier do contato no Chatwoot (telefone@..., JID de grupo/canal)
+	Phone     string          `json:"phone"`              // telefone p/ busca do contato (vazio em grupo/canal)
+	AltID     string          `json:"altId,omitempty"`    // identifier alternativo (JID @lid) p/ reencontrar contato criado antes do número resolver
+	Name      string          `json:"name"`               // nome do contato
+	Avatar    string          `json:"avatar"`             // URL do avatar (best-effort)
+	Prefix    string          `json:"prefix"`             // prefixo colado antes do texto (autor em grupo, título de espelho)
+	Private   bool            `json:"private"`            // nota privada (espelho do que saiu por fora)
+	Text      string          `json:"text"`               // texto final já formatado
+	SourceID  string          `json:"sourceId"`           // = ID da msg do WhatsApp; idempotência no Chatwoot (dedup na reentrega)
+	InReplyTo string          `json:"inReplyTo"`          // ID da msg citada (resposta)
+	MsgRaw    json.RawMessage `json:"msg,omitempty"`      // protojson da mensagem; presente só quando há mídia p/ re-baixar
+	Referral  map[string]any  `json:"referral,omitempty"` // origem de anúncio (CTWA); vira nota privada p/ o atendente
+	Attrs     map[string]any  `json:"attrs,omitempty"`    // content_attributes extras (ex.: wa_participant em grupo)
 }
 
 func (j cwJob) hasMedia() bool { return len(j.MsgRaw) > 0 }
+
+// formatReferralNote monta a nota privada que avisa o atendente que o contato
+// chegou por um anúncio (Click to WhatsApp), com os dados de campanha. Retorna
+// "" quando não há origem de anúncio.
+func formatReferralNote(ref map[string]any) string {
+	if len(ref) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("📢 *Contato veio de um anúncio (Click to WhatsApp)*")
+	line := func(label, key string) {
+		if v, ok := ref[key].(string); ok && v != "" {
+			b.WriteString("\n• " + label + ": " + v)
+		}
+	}
+	line("Título", "title")
+	line("Descrição", "body")
+	line("Link do anúncio", "sourceUrl")
+	line("ID do anúncio", "sourceId")
+	line("Click ID (ctwa_clid)", "ctwaClid")
+	line("Ref", "ref")
+	line("Origem", "utmSource")
+	line("Meio", "utmMedium")
+	return b.String()
+}
 
 // deliverContent monta a parte de CONTEÚDO do job a partir do evento (texto já
 // formatado, source_id, citação e, se houver mídia, o proto da mensagem para
@@ -401,6 +530,13 @@ func (j cwJob) hasMedia() bool { return len(j.MsgRaw) > 0 }
 // Avatar) antes de despachar.
 func deliverContent(evt *events.Message, prefix string, private bool) cwJob {
 	text := messageText(evt.Message)
+	// mensagem EDITADA pelo remetente: como evt.Info.ID == ID original, o Chatwoot
+	// deduplicaria e não mostraria nada. Postamos um balão NOVO marcado como
+	// editado e ligado ao original via in_reply_to (tratado mais abaixo).
+	_, editOrigID, isEdit := unwrapEdit(evt.Message)
+	if isEdit {
+		prefix = "✏️ _Editada:_\n" + prefix
+	}
 	// visualização única: sinaliza pro atendente (a mídia baixa e sobe normal)
 	if _, viewOnce := unwrapViewOnce(evt.Message); viewOnce {
 		text = strings.TrimRight("👁️ _Visualização única_\n"+text, "\n")
@@ -414,8 +550,12 @@ func deliverContent(evt *events.Message, prefix string, private bool) cwJob {
 		text += "\n_EID: " + evt.Info.ID + "_"
 	}
 	j := cwJob{Prefix: prefix, Private: private, Text: text, SourceID: evt.Info.ID}
-	// resposta com citação: in_reply_to = a msg citada
-	if ci := messageContextInfo(evt.Message); ci != nil {
+	if isEdit && editOrigID != "" {
+		// balão novo (source_id único) que aponta pro original via citação.
+		j.SourceID = editOrigID + ":edit:" + strconv.FormatInt(evt.Info.Timestamp.Unix(), 10)
+		j.InReplyTo = editOrigID
+	} else if ci := messageContextInfo(evt.Message); ci != nil {
+		// resposta com citação: in_reply_to = a msg citada
 		j.InReplyTo = ci.GetStanzaID()
 	}
 	// mídia: guarda o proto p/ re-baixar do WhatsApp na hora de postar (a fila fica
@@ -443,13 +583,26 @@ func (s *Session) chatwootSend(cfg ChatwootConfig, j cwJob) {
 // unidade retryável: qualquer passo que fale com o Chatwoot pode falhar aqui e o
 // job volta pra fila. Só re-baixa mídia do WhatsApp quando o job carrega uma.
 func (s *Session) execChatwootJob(cfg ChatwootConfig, j cwJob) error {
-	contactID, sourceID, err := cfg.ensureContact(j.ChatID, j.Phone, j.Name, j.Avatar)
+	// Nada a postar (mensagem de protocolo, tipo sem texto): não abre contato
+	// nem conversa — senão o Chatwoot ganha um ticket vazio.
+	if strings.TrimSpace(j.Text) == "" && !j.hasMedia() && formatReferralNote(j.Referral) == "" {
+		return nil
+	}
+	contactID, sourceID, err := cfg.ensureContact(j.ChatID, j.Phone, j.Name, j.Avatar, j.AltID)
 	if err != nil {
 		return fmt.Errorf("ensure contact: %w", err)
 	}
 	convID, err := cfg.ensureConversation(contactID, sourceID)
 	if err != nil {
 		return fmt.Errorf("ensure conversation: %w", err)
+	}
+	// origem de anúncio (CTWA): nota privada avisando de qual campanha o contato
+	// veio. Best-effort e dedup por source_id derivado (não repete na reentrega);
+	// nunca aborta a entrega da mensagem em si.
+	if note := formatReferralNote(j.Referral); note != "" {
+		if perr := cfg.postText(convID, note, cwPrivate, j.SourceID+":ref", "", 0, nil); perr != nil {
+			s.log.Debug("chatwoot: nota de referral falhou", "err", perr, "source", j.SourceID)
+		}
 	}
 	// mídia: re-baixa do WhatsApp e sobe como anexo. Se o download falhar (mídia
 	// expirada, etc.), cai para o texto — mantém o comportamento antigo.
@@ -460,7 +613,7 @@ func (s *Session) execChatwootJob(cfg ChatwootConfig, j cwJob) error {
 				data, derr := s.client.Download(context.Background(), dl)
 				if derr == nil && len(data) > 0 {
 					fname, mime := mediaMeta(&msg)
-					if perr := cfg.postAttachment(convID, j.Prefix+j.Text, fname, mime, data, dirFromPrivate(j.Private), j.SourceID, j.InReplyTo, 0); perr != nil {
+					if perr := cfg.postAttachment(convID, j.Prefix+j.Text, fname, mime, data, dirFromPrivate(j.Private), j.SourceID, j.InReplyTo, 0, j.Attrs); perr != nil {
 						return fmt.Errorf("post attachment: %w", perr)
 					}
 					return nil
@@ -471,7 +624,7 @@ func (s *Session) execChatwootJob(cfg ChatwootConfig, j cwJob) error {
 	if strings.TrimSpace(j.Text) == "" {
 		return nil
 	}
-	if err := cfg.postText(convID, j.Prefix+j.Text, dirFromPrivate(j.Private), j.SourceID, j.InReplyTo, 0); err != nil {
+	if err := cfg.postText(convID, j.Prefix+j.Text, dirFromPrivate(j.Private), j.SourceID, j.InReplyTo, 0, j.Attrs); err != nil {
 		return fmt.Errorf("post message: %w", err)
 	}
 	return nil
@@ -482,13 +635,35 @@ var avatarSynced sync.Map
 
 // ensureContact acha (por telefone, ou por identifier quando phone == "" no caso
 // de grupos/canais) ou cria o contato e garante o source_id da inbox.
-func (c ChatwootConfig) ensureContact(chatID, phone, name, avatarURL string) (contactID int, sourceID string, err error) {
-	// grupos/canais não têm telefone -> busca pelo identifier (o JID)
-	query := phone
-	if query == "" {
-		query = chatID
+func (c ChatwootConfig) ensureContact(chatID, phone, name, avatarURL string, altIDs ...string) (contactID int, sourceID string, err error) {
+	// buscas: por telefone (1:1) ou pelo identifier (grupo/canal), e ainda por
+	// quaisquer identificadores alternativos (ex.: o JID @lid do contato), para
+	// reencontrar um contato criado ANTES de resolvermos o número real e fazer o
+	// backfill do telefone nele — em vez de criar um contato duplicado.
+	queries := make([]string, 0, 2+len(altIDs))
+	if phone != "" {
+		queries = append(queries, phone)
+		// 9º dígito BR: o contato pode ter sido criado na OUTRA forma (com/sem o 9).
+		// A busca do Chatwoot é por substring e não casa as duas, então procuramos
+		// também pela variante p/ reencontrar e CANONICALIZAR em vez de duplicar.
+		if v := brNinthDigitVariant(phone); v != "" {
+			queries = append(queries, v)
+		}
+	} else {
+		queries = append(queries, chatID)
 	}
-	if res, code, e := c.req(http.MethodGet, "/contacts/search?q="+url.QueryEscape(query), nil); e == nil && code == 200 {
+	queries = append(queries, altIDs...)
+
+	seen := map[string]bool{}
+	for _, query := range queries {
+		if query == "" || seen[query] {
+			continue
+		}
+		seen[query] = true
+		res, code, e := c.req(http.MethodGet, "/contacts/search?q="+url.QueryEscape(query), nil)
+		if e != nil || code != 200 {
+			continue
+		}
 		for _, it := range asList(res["payload"]) {
 			m := asMap(it)
 			ident := asStr(m["identifier"])
@@ -511,6 +686,17 @@ func (c ChatwootConfig) ensureContact(chatID, phone, name, avatarURL string) (co
 			}
 			if id := asInt(m["id"]); id != 0 {
 				c.syncAvatar(id, avatarURL)
+				// Canonicaliza o contato achado numa forma divergente (ex.: cadastrado
+				// com o 9º dígito, ou via @lid antes de o PN resolver): phone_number,
+				// identifier E wacalls_chat_id → forma canônica, de uma vez. Corrigir só
+				// o telefone deixava o contato "meio migrado" (identifier/attr com o 9),
+				// e reply/dedup de echo/próximo match podiam divergir de novo. Best-effort.
+				needPhone := phone != "" && digitsOnly(asStr(m["phone_number"])) != phone
+				needIdent := phone != "" && ident != "" && ident != chatID
+				needAttr := phone != "" && attr != "" && attr != chatID
+				if needPhone || needIdent || needAttr {
+					c.canonicalizeContact(id, chatID, phone, asMap(m["custom_attributes"]))
+				}
 				if sid := sourceIDForInbox(m, c.InboxID); sid != "" {
 					return id, sid, nil
 				}
@@ -552,6 +738,67 @@ func (c ChatwootConfig) ensureContact(chatID, phone, name, avatarURL string) (co
 		sid, _ = c.ensureContactInbox(id)
 	}
 	return id, sid, nil
+}
+
+// backfillPhone corrige o phone_number de um contato existente que estava sem
+// número (ou com um número errado) — tipicamente um contato criado a partir de um
+// @lid antes de o telefone real (PN) resolver. Best-effort: o Chatwoot pode
+// recusar (ex.: número já pertence a outro contato); nesse caso não faz nada.
+func (c ChatwootConfig) backfillPhone(contactID int, phone string) {
+	_, _, _ = c.req(http.MethodPut, fmt.Sprintf("/contacts/%d", contactID), map[string]any{"phone_number": "+" + phone})
+}
+
+// canonicalizeContact põe um contato 100% na forma canônica de uma vez: phone_number,
+// identifier (<canônico>@s.whatsapp.net = chatID) e o atributo wacalls_chat_id. Mescla
+// os custom_attributes existentes (não apaga outros). Best-effort (PUT pode ser recusado).
+func (c ChatwootConfig) canonicalizeContact(contactID int, chatID, phone string, existingAttrs map[string]any) {
+	attrs := map[string]any{}
+	for k, v := range existingAttrs {
+		attrs[k] = v
+	}
+	attrs[cwChatIDAttr] = chatID
+	body := map[string]any{
+		"identifier":        chatID,
+		"custom_attributes": attrs,
+	}
+	if phone != "" {
+		body["phone_number"] = "+" + phone
+	}
+	_, _, _ = c.req(http.MethodPut, fmt.Sprintf("/contacts/%d", contactID), body)
+}
+
+// brNinthDigitVariant devolve a OUTRA forma de um celular BR quanto ao 9º dígito: se
+// vier SEM o 9 (55 + DDD + 8 díg.), devolve COM o 9; se vier COM, devolve sem. Vazio
+// para telefone fixo, não-BR ou formato inesperado (nunca chuta). Respeita o DDD.
+func brNinthDigitVariant(phone string) string {
+	d := digitsOnly(phone)
+	if !strings.HasPrefix(d, "55") {
+		return "" // não-BR
+	}
+	rest := d[2:] // DDD + assinante
+	if len(rest) < 10 || len(rest) > 11 {
+		return "" // precisa ser DDD(2) + 8 ou 9 dígitos
+	}
+	ddd := rest[:2]
+	sub := rest[2:]
+	if ddd[0] < '1' || ddd[0] > '9' { // DDD válido 11..99
+		return ""
+	}
+	switch len(sub) {
+	case 8:
+		// sem o 9: só celular (assinante começa em 6-9); fixo (2-5) não tem variante.
+		if sub[0] < '6' {
+			return ""
+		}
+		return "55" + ddd + "9" + sub
+	case 9:
+		// com o 9 na frente: devolve a forma sem o 9.
+		if sub[0] != '9' {
+			return ""
+		}
+		return "55" + ddd + sub[1:]
+	}
+	return ""
 }
 
 // syncAvatar atualiza a foto do contato existente (uma vez por processo).
@@ -605,8 +852,11 @@ func (c ChatwootConfig) ensureConversation(contactID int, sourceID string) (int,
 // opcionais. external_created_at guarda a data original da mensagem (importação);
 // o Chatwoot não a usa para exibir/ordenar — a timeline vem da ORDEM de inserção —
 // mas fica como metadado. Devolve nil quando não há nada a anexar.
-func contentAttrs(inReplyTo string, createdAt int64) map[string]any {
+func contentAttrs(inReplyTo string, createdAt int64, extra map[string]any) map[string]any {
 	ca := map[string]any{}
+	for k, v := range extra {
+		ca[k] = v
+	}
 	if inReplyTo != "" {
 		ca["in_reply_to_external_id"] = inReplyTo
 	}
@@ -649,13 +899,13 @@ func (d cwDir) applyDir(body map[string]any) {
 	}
 }
 
-func (c ChatwootConfig) postText(convID int, content string, dir cwDir, sourceID, inReplyTo string, createdAt int64) error {
+func (c ChatwootConfig) postText(convID int, content string, dir cwDir, sourceID, inReplyTo string, createdAt int64, extra map[string]any) error {
 	body := map[string]any{"content": content, "content_type": "text"}
 	dir.applyDir(body)
 	if sourceID != "" {
 		body["source_id"] = sourceID // = ID da msg do WhatsApp (elo p/ resposta)
 	}
-	if ca := contentAttrs(inReplyTo, createdAt); ca != nil {
+	if ca := contentAttrs(inReplyTo, createdAt, extra); ca != nil {
 		body["content_attributes"] = ca
 	}
 	_, code, e := c.req(http.MethodPost, fmt.Sprintf("/conversations/%d/messages", convID), body)
@@ -669,7 +919,7 @@ func (c ChatwootConfig) postText(convID int, content string, dir cwDir, sourceID
 }
 
 // postAttachment sobe a mídia como anexo (multipart) numa mensagem incoming.
-func (c ChatwootConfig) postAttachment(convID int, content, filename, mime string, data []byte, dir cwDir, sourceID, inReplyTo string, createdAt int64) error {
+func (c ChatwootConfig) postAttachment(convID int, content, filename, mime string, data []byte, dir cwDir, sourceID, inReplyTo string, createdAt int64, extra map[string]any) error {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	switch dir {
@@ -687,7 +937,7 @@ func (c ChatwootConfig) postAttachment(convID int, content, filename, mime strin
 	if sourceID != "" {
 		_ = mw.WriteField("source_id", sourceID)
 	}
-	if ca := contentAttrs(inReplyTo, createdAt); ca != nil {
+	if ca := contentAttrs(inReplyTo, createdAt, extra); ca != nil {
 		j, _ := json.Marshal(ca)
 		_ = mw.WriteField("content_attributes", string(j))
 	}
@@ -732,6 +982,15 @@ func shouldRelayWebhook(body map[string]any) bool {
 	}
 	if asStr(body["source_id"]) != "" {
 		return false
+	}
+	// Mensagem rica (produto/contato/pix/enquete/evento) que o AstraChat já
+	// enviou pela API direta (/messages/*) e só criou no timeline p/ o atendente
+	// ver. A flag content_attributes.astracall_rich_sent evita o reenvio como
+	// texto pelo bridge — senão o cliente receberia duplicado.
+	if ca, ok := body["content_attributes"].(map[string]any); ok {
+		if v, _ := ca["astracall_rich_sent"].(bool); v {
+			return false
+		}
 	}
 	return true
 }
@@ -784,11 +1043,33 @@ func (s *server) handleChatwootWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// se o agente respondeu uma mensagem, monta o contexto de citação
 	quote := sess.quoteContext(ctx, body)
+	// GRUPO: "@5561..." no texto vira menção de verdade (contextInfo.mentionedJid);
+	// o corpo do webhook do Chatwoot não tem como informar isso.
+	if jid.Server == types.GroupServer {
+		// "@todos"/"@all" marca o grupo inteiro
+		ms := sess.autoMentions(ctx, jid.String(), content, nil)
+		if m := sess.mentionTargets(ctx, ms); len(m) > 0 {
+			if quote == nil {
+				quote = &waE2E.ContextInfo{}
+			}
+			quote.MentionedJID = m
+		}
+		if hasMentionAll(ms) {
+			if quote == nil {
+				quote = &waE2E.ContextInfo{}
+			}
+			quote.NonJIDMentions = proto.Uint32(quote.GetNonJIDMentions() | 1)
+			content = mentionAllText(content)
+		}
+	}
 
 	var waMsgID string // ID da 1ª msg do WhatsApp enviada (vira source_id no Chatwoot)
+	var sendErr error  // última falha de envio ao WhatsApp (p/ sinalizar ao Chatwoot)
+	attempted := false // houve algo pra enviar (texto e/ou anexo)
 
 	// texto (só envia separado se não houver exatamente 1 anexo)
 	if strings.TrimSpace(content) != "" && len(attachments) != 1 {
+		attempted = true
 		signed := sign(content)
 		var msg *waE2E.Message
 		if quote != nil {
@@ -800,6 +1081,11 @@ func (s *server) handleChatwootWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if id, e := sess.sendAndMark(ctx, jid, msg); e == nil {
 			waMsgID = id
+		} else {
+			// antes o erro era descartado em silêncio: a mensagem sumia e o Chatwoot
+			// achava que entregou (recebia 200). Agora loga e sinaliza mais abaixo.
+			sendErr = e
+			s.log.Error("chatwoot->wa: envio de texto falhou", "err", e, "chat", chatID)
 		}
 	}
 	// anexos
@@ -815,10 +1101,12 @@ func (s *server) handleChatwootWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		// Chatwoot já entrega mimetype e nome reais no anexo; sem isso o Android
 		// mostra documento como ".bin" (assume application/octet-stream).
+		attempted = true
 		nameHint := firstNonEmptyOf(asStr(a["file_name"]), asStr(a["filename"]))
 		mimeHint := firstNonEmptyOf(asStr(a["content_type"]), asStr(a["mimetype"]))
 		id, ferr := sess.sendChatwootFile(ctx, jid, asStr(a["file_type"]), url, caption, nameHint, mimeHint, quote)
 		if ferr != nil {
+			sendErr = ferr
 			s.log.Error("chatwoot->wa: send file failed", "err", ferr)
 		} else if waMsgID == "" {
 			waMsgID = id
@@ -829,7 +1117,26 @@ func (s *server) handleChatwootWebhook(w http.ResponseWriter, r *http.Request) {
 		if cwMsgID := asInt(body["id"]); cwMsgID != 0 {
 			go sess.setMessageSourceID(cwMsgID, waMsgID)
 		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
 	}
+	if attempted {
+		// NADA foi enviado ao WhatsApp (ex.: sessão caída / websocket EOF). NÃO
+		// responder 200 — isso fazia o Chatwoot considerar entregue e a mensagem
+		// sumia sem retry. Retorna erro pra o Chatwoot re-tentar o webhook e/ou
+		// marcar a mensagem como falha (visível ao atendente). Como no sucesso o
+		// source_id bloqueia reentrega, aqui (sem envio) não há risco de duplicar.
+		errMsg := "envio ao WhatsApp falhou (sessão indisponível?)"
+		if sendErr != nil {
+			_, body := sendErrorResponse(sendErr)
+			errMsg = body["error"]
+		}
+		s.log.Error("chatwoot->wa: nenhuma mensagem enviada; sinalizando falha ao Chatwoot",
+			"chat", chatID, "err", errMsg)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": errMsg, "status": "not_sent"})
+		return
+	}
+	// nada pra enviar (ex.: webhook sem conteúdo relevante): ok silencioso.
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -923,7 +1230,7 @@ func (c ChatwootConfig) messageSourceID(convID, msgID int) string {
 // nameHint/mimeHint vêm do payload do Chatwoot (file_name/content_type); são usados
 // no envio de documento para o WhatsApp Android não exibir o arquivo como ".bin".
 func (s *Session) sendChatwootFile(ctx context.Context, jid types.JID, fileType, url, caption, nameHint, mimeHint string, quote *waE2E.ContextInfo) (string, error) {
-	data, err := fetchMedia("", url)
+	data, httpCT, err := fetchMediaWithType("", url, false) // data_url do Chatwoot (confiável, pode ser host interno)
 	if err != nil {
 		return "", err
 	}
@@ -945,14 +1252,15 @@ func (s *Session) sendChatwootFile(ctx context.Context, jid types.JID, fileType,
 		if terr != nil {
 			ogg = data // fallback: envia o original
 		}
-		up, e := s.client.Upload(ctx, ogg, whatsmeow.MediaAudio)
+		up, e := s.uploadVoiceNote(ctx, ogg)
 		if e != nil {
 			return "", e
 		}
 		am := &waE2E.AudioMessage{
 			Mimetype: proto.String("audio/ogg; codecs=opus"), PTT: proto.Bool(true),
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
-			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
+			MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+			FileEncSHA256:     up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
 			ContextInfo: quote,
 		}
 		if terr == nil {
@@ -969,7 +1277,9 @@ func (s *Session) sendChatwootFile(ctx context.Context, jid types.JID, fileType,
 			Caption: proto.String(caption), Mimetype: proto.String("video/mp4"),
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
-			ContextInfo: quote,
+			StreamingSidecar:  up.StreamingSidecar,
+			MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+			ContextInfo:       quote,
 		}})
 	default:
 		up, e := s.client.Upload(ctx, data, whatsmeow.MediaDocument)
@@ -977,9 +1287,9 @@ func (s *Session) sendChatwootFile(ctx context.Context, jid types.JID, fileType,
 			return "", e
 		}
 		// Resolve mimetype/nome reais: hint do Chatwoot > extensão do arquivo >
-		// fallback genérico. Garante que o nome carregue a extensão (Android usa
-		// isso para exibir o tipo em vez de ".bin").
-		mime := firstNonEmptyOf(mimeHint, mimeByFileName(filename), "application/octet-stream")
+		// Content-Type do download > farejamento dos bytes. Garante que o nome
+		// carregue a extensão (Android usa isso para exibir o tipo em vez de ".bin").
+		mime := resolveDocMime(mimeHint, filename, httpCT, data)
 		filename = ensureFileExt(filename, mime)
 		// documento COM legenda: repassa o content do Chatwoot como caption, no mesmo
 		// tratamento de imagem/vídeo (embrulhado em documentWithCaptionMessage).
@@ -1095,9 +1405,12 @@ func (s *server) handleChatwootResolve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "account_id and conversation_id required"})
 		return
 	}
-	s.log.Info("chatwoot resolve", "account_id", accountID, "conversation_id", convID)
+	// Host do Chatwoot de onde veio o widget (Origin): separa contas de mesmo número
+	// em instalações diferentes de Chatwoot.
+	host := s.sessions.chatwootScopeHost(r.Header.Get("Origin"))
+	s.log.Info("chatwoot resolve", "account_id", accountID, "conversation_id", convID, "host", host)
 	// Qualquer sessão da conta serve só para consultar a conversa (mesmo token de conta).
-	probe := s.sessions.sessionForChatwootAccount(accountID)
+	probe := s.sessions.sessionForChatwoot(host, accountID, 0)
 	if probe == nil {
 		s.log.Warn("chatwoot resolve: no session for account", "account_id", accountID)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no session linked to this chatwoot account"})
@@ -1111,7 +1424,7 @@ func (s *server) handleChatwootResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	// Amarra empresa + caixa: a sessão tem que ser a da inbox desta conversa.
 	inboxID := asInt(res["inbox_id"])
-	sess := s.sessions.sessionForChatwootInbox(accountID, inboxID)
+	sess := s.sessions.sessionForChatwoot(host, accountID, inboxID)
 	if sess == nil {
 		s.log.Warn("chatwoot resolve: no session for inbox", "account_id", accountID, "inbox_id", inboxID)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no session linked to this inbox", "inbox_id": strconv.Itoa(inboxID)})
@@ -1122,8 +1435,17 @@ func (s *server) handleChatwootResolve(w http.ResponseWriter, r *http.Request) {
 	phone := ""
 	if ca := asMap(sender["custom_attributes"]); ca != nil {
 		raw := asStr(ca[cwChatIDAttr])
-		// Fix (@diegotiemann, PR #11): grupo não tem telefone p/ o widget de chamada.
-		if raw != "" && !isGroupChatID(raw) {
+		// Conversa de GRUPO: não tem telefone, mas o widget pode ligar PRO GRUPO
+		// (chamada em grupo). Devolve o JID do grupo e se a função está ligada.
+		if raw != "" && isGroupChatID(raw) {
+			s.log.Info("chatwoot resolve ok (grupo)", "session", sess.id, "inbox_id", inboxID, "group", raw, "name", name)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"session_id": sess.id, "inbox_id": inboxID, "phone": "", "name": name,
+				"group": true, "group_jid": raw, "group_calls": groupCallsEnabled(),
+			})
+			return
+		}
+		if raw != "" {
 			if jid, e := types.ParseJID(raw); e == nil {
 				phone = sess.realPhone(jid) // converte LID->PN se necessário
 			} else {
@@ -1178,6 +1500,7 @@ func (s *server) handleSetChatwoot(w http.ResponseWriter, r *http.Request) {
 	sess.setChatwoot(cfg)
 	b, _ := json.Marshal(cfg)
 	_ = sess.mgr.store.setChatwoot(r.Context(), sess.id, string(b))
+	cfg.AccountToken = "" // não devolve o token (mesma regra do GET)
 	writeJSON(w, http.StatusOK, map[string]any{"chatwoot": cfg})
 }
 
@@ -1323,6 +1646,41 @@ func mimeByFileName(name string) string {
 	return ""
 }
 
+// isGenericMime informa se o mimetype é vazio ou o genérico "não sei o que é"
+// (application/octet-stream) — casos em que o WhatsApp Android exibe ".bin".
+func isGenericMime(m string) bool {
+	m = strings.TrimSpace(strings.ToLower(m))
+	return m == "" || m == "application/octet-stream"
+}
+
+// resolveDocMime escolhe o melhor mimetype real para um documento, tentando em
+// ordem: hint do Chatwoot > extensão do nome > Content-Type do download HTTP >
+// farejamento dos bytes (http.DetectContentType reconhece %PDF, ZIP, etc.).
+// Ignora candidatos genéricos (octet-stream) para não deixar o arquivo virar
+// ".bin" no celular do destinatário. Só cai no genérico se nada mais servir.
+func resolveDocMime(mimeHint, filename, httpCT string, data []byte) string {
+	strip := func(m string) string {
+		if i := strings.IndexByte(m, ';'); i >= 0 {
+			m = m[:i]
+		}
+		return strings.TrimSpace(m)
+	}
+	candidates := []string{
+		strip(mimeHint),
+		mimeByFileName(filename),
+		strip(httpCT),
+	}
+	if len(data) > 0 {
+		candidates = append(candidates, strip(http.DetectContentType(data)))
+	}
+	for _, c := range candidates {
+		if !isGenericMime(c) {
+			return c
+		}
+	}
+	return "application/octet-stream"
+}
+
 // ensureFileExt garante que o nome tenha extensão; se faltar, deriva do mimetype
 // (o WhatsApp Android usa a extensão do nome para exibir o tipo do documento).
 func ensureFileExt(name, mimeType string) string {
@@ -1345,6 +1703,7 @@ func ensureFileExt(name, mimeType string) string {
 func downloadableOf(m *waE2E.Message) whatsmeow.DownloadableMessage {
 	m, _ = unwrapViewOnce(m)
 	m = unwrapDocCaption(m)
+	m = unwrapBotForwarded(m)
 	switch {
 	case m.GetImageMessage() != nil:
 		return m.GetImageMessage()
@@ -1369,6 +1728,7 @@ func downloadableOf(m *waE2E.Message) whatsmeow.DownloadableMessage {
 func mediaMeta(m *waE2E.Message) (string, string) {
 	m, _ = unwrapViewOnce(m)
 	m = unwrapDocCaption(m)
+	m = unwrapBotForwarded(m)
 	switch {
 	case m.GetImageMessage() != nil:
 		return "image.jpg", firstNonEmpty(m.GetImageMessage().GetMimetype(), "image/jpeg")
