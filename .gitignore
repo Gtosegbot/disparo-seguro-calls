@@ -50,3 +50,7 @@ Thumbs.db
 /server
 /prints/
 /cmd/server/server
+
+# Variáveis de ambiente locais (credenciais reais - nunca versionar)
+.env
+.env.local
